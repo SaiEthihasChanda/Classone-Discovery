@@ -440,18 +440,18 @@ function roundTop(x: number, y: number, w: number, h: number, r: number): string
 
 const CAMPAIGN_STATUS: Record<string, string> = { draft: 'Draft', scheduled: 'Scheduled', sending: 'Sending', paused: 'Paused', done: 'Sent', cancelled: 'Cancelled' };
 
-/** Campaign emails in the period, step by step to a booked demo. */
+/** Campaign emails in the period, step by step to a visit request. */
 function Engagement({ e }: { e: NonNullable<DashboardData['outreach']['engagement']> }) {
   const steps = [
     { label: 'Campaign emails', n: e.emailed },
     { label: 'Opened', n: e.opened, hint: 'An estimate: some mail apps block images, others load them for privacy.' },
     { label: 'Clicked a link', n: e.clicked },
-    { label: 'Opened the booking page', n: e.clickedBooking },
-    { label: 'Then booked', n: e.bookedAfterClick },
+    { label: 'Opened the visit-request page', n: e.clickedBooking },
+    { label: 'Then requested a visit', n: e.bookedAfterClick },
   ];
   return (
     <div className="dash-engage">
-      <h3 className="dash-h3">From email to booked demo</h3>
+      <h3 className="dash-h3">From email to visit request</h3>
       <div className="results-funnel">
         {steps.map((s, i) => (
           <div key={s.label} title={s.hint}>
@@ -467,10 +467,10 @@ function Engagement({ e }: { e: NonNullable<DashboardData['outreach']['engagemen
       <p className="muted small" style={{ margin: '6px 0 0' }}>
         {e.clickedNotBooked > 0 && (
           <>
-            <strong>{e.clickedNotBooked}</strong> opened the booking page but did not book — open the campaign to follow up. ·{' '}
+            <strong>{e.clickedNotBooked}</strong> opened the visit-request page but did not request a visit — open the campaign to follow up. ·{' '}
           </>
         )}
-        {e.bookings} demo{e.bookings === 1 ? '' : 's'} booked on the booking page in this period, from any source.
+        {e.bookings} visit request{e.bookings === 1 ? '' : 's'} in this period, from any source.
       </p>
     </div>
   );

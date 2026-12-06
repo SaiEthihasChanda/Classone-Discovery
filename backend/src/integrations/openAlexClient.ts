@@ -1036,3 +1036,36 @@ export async function getAuthor(authorId: string, institutionId?: string): Promi
       .map((i) => ({ id: short(i.id), name: i.display_name!, lineage: (i.lineage ?? []).map(short) })),
   };
 }
+
+/**
+ * Where an institution is: its city and state/region, by OpenAlex id, or by name when no id is
+ * known (a search, best match in India). Single-record and search lookups are free. Null when
+ * OpenAlex does not know it.
+ */
+export async function getInstitutionLocation(params: { openAlexId?: string; name?: string }): Promise<{ city?: string; state?: string; lat?: number; lng?: number; openAlexId?: string } | null> {
+  interface Geo {
+    id?: string;
+    geo?: { city?: string; region?: string; latitude?: number; longitude?: number; country_code?: string };
+  }
+  const pick = (g?: Geo | null) => (g?.geo?.city || g?.geo?.region ? { city: g.geo!.city, state: g.geo!.region, lat: g.geo!.latitude, lng: g.geo!.longitude, openAlexId: g.id?.split('/').pop() } : null);
+  try {
+    if (params.openAlexId) {
+      const url = new URL(`${BASE_URL}/institutions/${params.openAlexId.split('/').pop()}`);
+      url.searchParams.set('select', 'id,geo');
+      if (env.OPENALEX_MAILTO) url.searchParams.set('mailto', env.OPENALEX_MAILTO);
+      return pick(await fetchOpenAlex<Geo>(url.toString(), 0));
+    }
+    if (params.name?.trim()) {
+      const url = new URL(`${BASE_URL}/institutions`);
+      url.searchParams.set('search', params.name.trim());
+      url.searchParams.set('filter', 'country_code:in');
+      url.searchParams.set('per-page', '1');
+      url.searchParams.set('select', 'id,geo');
+      if (env.OPENALEX_MAILTO) url.searchParams.set('mailto', env.OPENALEX_MAILTO);
+      return pick((await fetchOpenAlex<{ results?: Geo[] }>(url.toString(), 0)).results?.[0]);
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}

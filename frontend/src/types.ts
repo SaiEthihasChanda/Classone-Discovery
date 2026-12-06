@@ -18,7 +18,9 @@ export type LeadSourceType =
   | 'manual_discovery_trigger'
   | 'faculty_roster'
   | 'inbound_email'
-  | 'website_enquiry';
+  | 'website_enquiry'
+  | 'visit_interest'
+  | 'conference';
 
 export type FollowUpStatusSummary = 'not_started' | 'in_progress' | 'closed';
 
@@ -236,6 +238,7 @@ export interface Person {
   lastSnippet?: string;
   lastSubject?: string;
   lastDirection?: 'inbound' | 'outbound';
+  team?: boolean;
 }
 
 export type PeopleFilter = 'all' | 'needs_reply' | 'overdue' | 'unread' | 'drafts' | 'leads' | 'new';
@@ -695,6 +698,8 @@ export interface ScheduleEvent {
   checkOut?: FieldPoint;
   outcome?: string;
   source?: 'app' | 'booking';
+  /** Set when this calendar entry is a trip (Schedules → Trips). */
+  tripId?: string;
   booking?: { name?: string; email?: string; phone?: string; institution?: string; message?: string };
 }
 export type EventInput = Partial<Omit<ScheduleEvent, 'id' | 'displayStatus' | 'onTheWay' | 'checkIn' | 'checkOut' | 'assignee'>> & { assignee?: string | null };
@@ -706,28 +711,8 @@ export interface FieldPerson {
   next: ScheduleEvent | null;
   lastLocation: { lat: number; lng: number; at: string; eventTitle: string; kind: 'onTheWay' | 'checkIn' | 'checkOut' } | null;
   visits: ScheduleEvent[];
-}
-export interface BookingSettings {
-  enabled: boolean;
-  title: string;
-  days: number[];
-  startTime: string;
-  endTime: string;
-  durationMinutes: number;
-  bufferMinutes: number;
-  horizonDays: number;
-  noticeHours: number;
-  mode: 'online' | 'in_person';
-  assignee?: string;
-  intro: string;
-}
-export interface PublicBooking {
-  open: boolean;
-  title: string;
-  intro: string;
-  durationMinutes: number;
-  mode: 'online' | 'in_person';
-  slots: Array<{ start: string; end: string }>;
+  /** The trip they are on today, and how far through it they are. */
+  trip: { id: string; title: string; met: number; confirmed: number; total: number; atNow: string | null } | null;
 }
 
 /** One recipient of a sent campaign, and what they did with it. */
@@ -751,4 +736,109 @@ export interface CampaignResultRow {
 export interface CampaignResults {
   rows: CampaignResultRow[];
   summary: { sent: number; opened: number; clicked: number; clickedBooking: number; booked: number; clickedNotBooked: number; replied: number };
+}
+
+// --- Visits by place --------------------------------------------------------------------------------------
+export type RequestStatus = 'waiting' | 'planned' | 'invited' | 'confirmed' | 'declined' | 'met' | 'not_met' | 'withdrawn';
+export type Via = 'web' | 'email' | 'phone' | 'app' | 'system';
+export interface VisitPoint {
+  at: string;
+  lat?: number;
+  lng?: number;
+}
+export interface VisitRequest {
+  id: string;
+  leadId?: string;
+  email?: string;
+  name: string;
+  phone?: string;
+  institution?: string;
+  department?: string;
+  address?: string;
+  city?: string;
+  state?: string;
+  pincode?: string;
+  lat?: number;
+  lng?: number;
+  interest?: string;
+  preferredWeeks?: string;
+  source: 'interest_page' | 'email' | 'website_enquiry' | 'team';
+  status: RequestStatus;
+  tripId?: string;
+  answeredByPhone?: boolean;
+  invitedAt?: string;
+  respondedAt?: string;
+  checkIn?: VisitPoint;
+  checkOut?: VisitPoint;
+  outcome?: string;
+  history: Array<{ at: string; action: string; via: Via; by?: string; byName?: string; note?: string }>;
+  createdAt: string;
+}
+export interface VisitPool {
+  state: string;
+  count: number;
+  oldest: string;
+  flagged: string | null;
+  cities: Array<{ city: string; count: number; oldest: string; flagged: string | null; requests: VisitRequest[] }>;
+}
+export interface VisitSettings {
+  cityThreshold: number;
+  stateThreshold: number;
+  maxWaitWeeks: number;
+}
+export type TripStatus = 'planned' | 'invited' | 'in_progress' | 'done' | 'cancelled';
+export interface Trip {
+  id: string;
+  title: string;
+  city?: string;
+  state?: string;
+  startDate: string;
+  endDate: string;
+  assignee: string;
+  assigneeName?: string;
+  notes?: string;
+  status: TripStatus;
+  counts?: Partial<Record<RequestStatus, number>>;
+  people?: VisitRequest[];
+}
+export type RequestAction = 'confirm' | 'decline' | 'withdraw' | 'reopen' | 'preferred_weeks' | 'edit' | 'met' | 'not_met' | 'remove_from_trip';
+export interface InterestDetails {
+  leadId?: string;
+  name?: string;
+  email?: string;
+  phone?: string;
+  institution?: string;
+  department?: string;
+  address?: string;
+  city?: string;
+  state?: string;
+  pincode?: string;
+  interest?: string;
+  preferredWeeks?: string;
+}
+
+export interface Conference {
+  id: string;
+  token?: string;
+  name: string;
+  venue?: string;
+  city?: string;
+  startsOn?: string;
+  endsOn?: string;
+  notes?: string;
+  active: boolean;
+  captured: number;
+}
+export interface ConferenceCapture {
+  leadId: string;
+  name: string;
+  email?: string;
+  phone?: string;
+  institution?: string;
+  status: string;
+  note?: string;
+  interestedIn?: string[];
+  designation?: string;
+  capturedBy?: string;
+  capturedAt?: string;
 }

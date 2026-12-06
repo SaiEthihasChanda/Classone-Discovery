@@ -58,6 +58,12 @@ export function FieldBoard() {
                   {p.current.status === 'checked_in' && p.current.checkIn && <> since {fmtTime(p.current.checkIn.at)}</>}
                 </p>
               )}
+              {p.trip && (
+                <p className="field-now">
+                  On <strong>{p.trip.title}</strong> — {p.trip.met} of {p.trip.confirmed || p.trip.total} met
+                  {p.trip.atNow ? <> · with <strong>{p.trip.atNow}</strong> now</> : null}
+                </p>
+              )}
               {p.next && (
                 <p className="muted small" style={{ margin: '0 0 8px' }}>
                   Next: {fmtTime(p.next.start)} · {p.next.title}

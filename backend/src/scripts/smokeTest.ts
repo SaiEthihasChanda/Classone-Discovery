@@ -1575,6 +1575,10 @@ async function main(): Promise<void> {
   await runResultsTests(check);
   const { runFundingTests } = await import('./fundingTests.js');
   await runFundingTests(check, base);
+  const { runVisitTests } = await import('./visitTests.js');
+  await runVisitTests(check, base);
+  const { runMailboxTests } = await import('./mailboxTests.js');
+  await runMailboxTests(check);
 
   // --- Teardown -----------------------------------------------------------
   server.close();

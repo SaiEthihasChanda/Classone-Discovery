@@ -43,6 +43,8 @@ const scheduleEventSchema = new Schema(
     createdBy: String,
     notifiedAssignee: String,
     reminderSentFor: String,
+    /** A trip's calendar entry (services/visits/visitService.ts). */
+    tripId: { type: String, index: true },
   },
   { collection: 'schedule_events', timestamps: true, versionKey: false },
 );

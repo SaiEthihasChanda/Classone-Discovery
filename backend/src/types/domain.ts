@@ -27,7 +27,11 @@ export type LeadSourceType =
   /** Wrote to the sales inbox first (services/email/inboxPoller.ts). */
   | 'inbound_email'
   /** Sent the enquiry form on classonesystems.in (services/enquiries/enquiryWatcher.ts). */
-  | 'website_enquiry';
+  | 'website_enquiry'
+  /** Registered interest in a visit on the public page (services/visits/visitService.ts). */
+  | 'visit_interest'
+  /** Met at a conference stall (routes/conferences.routes.ts). */
+  | 'conference';
 
 /**
  * Lifecycle of a lead.
@@ -346,6 +350,10 @@ export interface ThreadFollowUp {
 
 export interface EmailThread {
   id: string;
+  /** Whose mailbox it is in (the person's sign-in email); unset = the shared mailbox. */
+  mailbox?: string;
+  /** With a teammate: internal mail, no lead, no follow-ups, nothing waiting on an answer. */
+  team?: boolean;
   /** Absent for someone not (yet) in the CRM — the conversation is with `contactEmail`. */
   leadId?: string;
   /** Who the conversation is with (lowercase). Older threads only have leadEmailSnapshot. */
@@ -407,7 +415,11 @@ export type ActivityType =
   | 'visit_updated'
   | 'visit_checked_in'
   | 'visit_checked_out'
-  | 'booking_created';
+  | 'booking_created'
+  | 'visit_requested'
+  | 'trip_planned'
+  | 'visit_updated_request'
+  | 'call_logged';
 
 export type ActivitySeverity = 'info' | 'warning' | 'critical';
 

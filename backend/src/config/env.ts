@@ -94,6 +94,10 @@ const envSchema = z.object({
   GMAIL_CLIENT_ID: z.string().optional(),
   GMAIL_CLIENT_SECRET: z.string().optional(),
   GMAIL_REFRESH_TOKEN: z.string().optional(),
+  // Per-person Gmail (services/email/mailboxService.ts): a "Web application" OAuth client, and its redirect URI.
+  GMAIL_WEB_CLIENT_ID: z.string().optional(),
+  GMAIL_WEB_CLIENT_SECRET: z.string().optional(),
+  MAILBOX_REDIRECT_URI: z.string().url().optional(),
 
   OPENALEX_MAILTO: z.string().optional(),
   // Free key from openalex.org/settings/api. Raises the daily allowance from

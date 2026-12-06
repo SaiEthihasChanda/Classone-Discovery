@@ -1,7 +1,7 @@
 /**
  * A sent campaign, person by person: who opened, which links they clicked, who opened the demo
- * booking page, who booked, who replied — filterable, with a one-click follow-up (for approval) to
- * people who looked at the booking page but did not book.
+ * visit-request page, who requested a visit, who replied — filterable, with a one-click follow-up
+ * (for approval) to people who looked at the page but did not request one.
  */
 import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -16,7 +16,7 @@ type Filter = 'all' | 'opened' | 'clicked' | 'notBooked' | 'booked' | 'replied';
 const linkLabel = (url: string) => {
   try {
     const u = new URL(url);
-    if (/^\/book\/?$/.test(u.pathname)) return 'Booking page';
+    if (/^\/book\/?$/.test(u.pathname)) return 'Visit request page';
     const last = u.pathname.split('/').filter(Boolean).pop();
     return last ? decodeURIComponent(last).replace(/[-_]/g, ' ') : u.hostname.replace(/^www\./, '');
   } catch {
@@ -62,12 +62,12 @@ export function CampaignResults({ campaignId, tick }: { campaignId: string; tick
     { label: 'Emailed', n: s.sent },
     { label: 'Opened', n: s.opened, hint: 'An estimate: some mail apps block images, others load them for privacy.' },
     { label: 'Clicked a link', n: s.clicked },
-    { label: 'Opened the booking page', n: s.clickedBooking },
-    { label: 'Booked a demo', n: s.booked },
+    { label: 'Opened the visit-request page', n: s.clickedBooking },
+    { label: 'Requested a visit', n: s.booked },
   ];
 
   const nudge = async () => {
-    if (!window.confirm(`Draft a short follow-up for the ${s.clickedNotBooked} ${s.clickedNotBooked === 1 ? 'person' : 'people'} who opened the booking page but did not book?\n\nThe drafts wait in Conversations → Needs you; nothing is sent until someone approves each one.`)) return;
+    if (!window.confirm(`Draft a short follow-up for the ${s.clickedNotBooked} ${s.clickedNotBooked === 1 ? 'person' : 'people'} who opened the visit-request page but did not request a visit?\n\nThe drafts wait in Conversations → Needs you; nothing is sent until someone approves each one.`)) return;
     setBusy(true);
     setNote(null);
     try {
@@ -96,7 +96,7 @@ export function CampaignResults({ campaignId, tick }: { campaignId: string; tick
       {s.clickedNotBooked > 0 && (
         <div className="results-callout">
           <span>
-            <strong>{s.clickedNotBooked}</strong> {s.clickedNotBooked === 1 ? 'person' : 'people'} opened the booking page but did not book.
+            <strong>{s.clickedNotBooked}</strong> {s.clickedNotBooked === 1 ? 'person' : 'people'} opened the visit-request page but did not request a visit.
           </span>
           <span className="row" style={{ gap: 8 }}>
             <button className="btn btn-sm btn-ghost" onClick={() => setFilter('notBooked')}>
@@ -118,8 +118,8 @@ export function CampaignResults({ campaignId, tick }: { campaignId: string; tick
           { key: 'all', label: 'Everyone', count: s.sent },
           { key: 'opened', label: 'Opened', count: s.opened },
           { key: 'clicked', label: 'Clicked', count: s.clicked },
-          { key: 'notBooked', label: "Didn't book", count: s.clickedNotBooked },
-          { key: 'booked', label: 'Booked', count: s.booked },
+          { key: 'notBooked', label: 'No request', count: s.clickedNotBooked },
+          { key: 'booked', label: 'Requested', count: s.booked },
           { key: 'replied', label: 'Replied', count: s.replied },
         ]}
         value={filter}
@@ -139,13 +139,13 @@ export function CampaignResults({ campaignId, tick }: { campaignId: string; tick
               <div className="results-tags">
                 {r.openedAt ? <span className="rtag opened" title={`First opened ${relativeTime(r.openedAt)}${r.opens > 1 ? ` · ${r.opens} opens` : ''}`}>Opened</span> : <span className="rtag none">Not opened</span>}
                 {[...new Set(r.links.map((l) => linkLabel(l.url)))].map((l) => (
-                  <span key={l} className={`rtag link${l === 'Booking page' ? ' booking' : ''}`}>
-                    {l === 'Booking page' ? '📅 ' : '↗ '}
+                  <span key={l} className={`rtag link${l === 'Visit request page' ? ' booking' : ''}`}>
+                    {l === 'Visit request page' ? '📅 ' : '↗ '}
                     {l}
                   </span>
                 ))}
-                {r.booked && <span className="rtag booked">Booked · {new Date(r.booked.start).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</span>}
-                {r.clickedBooking && !r.booked && <span className="rtag warn">Didn't book{r.nudged ? ' · followed up' : ''}</span>}
+                {r.booked && <span className="rtag booked">Requested a visit · {new Date(r.booked.start).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}</span>}
+                {r.clickedBooking && !r.booked && <span className="rtag warn">No visit request{r.nudged ? ' · followed up' : ''}</span>}
                 {r.replied && <span className="rtag replied">Replied</span>}
               </div>
             </div>

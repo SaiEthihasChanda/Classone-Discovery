@@ -32,7 +32,7 @@ const { notifyAutoFollowUp } = await import('../services/email/followUpScheduler
 const { notifyTeam, getLaunchSettings } = await import('../services/campaigns/productLaunch.js');
 const { duplicateCampaign, updateCampaign, startCampaign } = await import('../services/campaigns/campaignService.js');
 const { sendWeeklySummary } = await import('../services/reports/weeklySummary.js');
-const { notifyAssignee, morningDigest, book, getBookingSettings, setBookingSettings, freeSlots, getEvent } = await import('../services/schedules/scheduleService.js');
+const { notifyAssignee, morningDigest, getEvent } = await import('../services/schedules/scheduleService.js');
 const { notifyFinishedRuns } = await import('../services/pipeline/runNotifier.js');
 
 // The sample customer whose emails land in the owner's inbox.
@@ -172,15 +172,11 @@ if (want('morning')) {
   console.log('morning list to', await morningDigest(new Date(new Date().setHours(8, 0, 0, 0)) > new Date() ? new Date() : new Date()));
 }
 
-if (want('booking')) {
-  const prev = await getBookingSettings();
-  await setBookingSettings({ assignee: ME });
-  const slot = (await freeSlots())[3];
-  if (slot) {
-    await book({ start: slot.start, name: 'Dr. Meera Krishnan', email: ME, institution: 'IIT Madras', phone: '+91 98400 00000', message: 'Would like to see EIS on coin cells with the MultiPalmSens4.' });
-    console.log('booking confirmation + assignee notice sent');
-  }
-  await setBookingSettings({ assignee: prev.assignee ?? '' } as never);
+if (want('trip')) {
+  const { registerInterest, createTrip, inviteTrip } = await import('../services/visits/visitService.js');
+  const r = await registerInterest({ name: 'Dr. Meera Krishnan', email: ME, institution: 'Indian Institute of Technology Madras', city: 'Chennai', state: 'Tamil Nadu', interest: 'EIS on coin cells with the MultiPalmSens4' }, 'interest_page', 'web');
+  const t = await createTrip({ requestIds: [r.id], startDate: new Date(Date.now() + 10 * 86_400_000), endDate: new Date(Date.now() + 11 * 86_400_000), assignee: ME }, { email: ME, name: 'Sai Ethihas Chanda' });
+  console.log('trip planned, executive emailed; invite:', await inviteTrip(t.id, { email: ME }));
 }
 
 if (want('run')) {

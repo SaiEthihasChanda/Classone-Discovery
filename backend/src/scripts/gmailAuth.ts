@@ -49,6 +49,11 @@ async function main(): Promise<void> {
       }
       const code = url.searchParams.get('code');
       const error = url.searchParams.get('error');
+      // A prefetch or reload can hit the callback without Google's parameters: keep waiting for the real one.
+      if (!code && !error) {
+        res.end('Waiting for Google — approve access in the Google tab.');
+        return;
+      }
       res.end(
         error
           ? 'Authorization failed — you can close this tab and check the terminal.'
@@ -56,8 +61,7 @@ async function main(): Promise<void> {
       );
       server.close();
       if (error) reject(new Error(error));
-      else if (code) resolve(code);
-      else reject(new Error('No authorization code in the redirect'));
+      else resolve(code!);
     });
     server.listen(PORT);
   });

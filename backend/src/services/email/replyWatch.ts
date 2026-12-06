@@ -227,7 +227,10 @@ export const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', 
 export const para = (s: string) => esc(s).replace(/\n/g, '<br>');
 export const button = (href: string, label: string, primary = true) =>
   `<a href="${esc(href)}" style="display:inline-block;padding:9px 16px;margin:0 8px 0 0;border-radius:7px;text-decoration:none;font-weight:600;font-size:14px;${primary ? `background:${NAVY};color:#fff` : `background:#eef1f8;color:${NAVY}`}">${esc(label)}</a>`;
+/** The logo at the top of every team email (an inline image the mail transport attaches — see transports/index.ts). */
+export const EMAIL_LOGO_CID = 'classone-discovery-logo';
 export const shell = (title: string, intro: string, body: string) => `<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;color:#1a2033;max-width:680px">
+<img src="cid:${EMAIL_LOGO_CID}" width="198" height="48" alt="ClassOne Discovery" style="display:block;margin:0 0 16px;border:0">
 <h2 style="margin:0 0 4px;font-size:19px;color:${NAVY}">${esc(title)}</h2><p style="margin:0 0 18px;color:#4b5563">${intro}</p>${body}
 <p style="margin:20px 0 0;color:#9aa1ad;font-size:12px">From ClassOne Discovery.${body.includes('Review &amp; send') ? ' "Review &amp; send" opens a page to check the reply and send it — nothing is sent from this email by itself.' : ''}</p></div>`;
 const daysSince = (d: Date | string, now: Date) => Math.max(1, Math.floor((now.getTime() - new Date(d).getTime()) / (24 * HOUR)));

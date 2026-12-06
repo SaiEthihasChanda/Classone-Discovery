@@ -1,4 +1,4 @@
-/** Tests for campaign results: clicks, booking-page visits, bookings, replies, and the nudge (campaignResults.ts). */
+/** Tests for campaign results: clicks, booking-page visits, interest registered, replies, and the nudge (campaignResults.ts). */
 import assert from 'node:assert/strict';
 
 type Check = (name: string, fn: () => Promise<void> | void) => Promise<void>;
@@ -7,7 +7,7 @@ export async function runResultsTests(check: Check): Promise<void> {
   const r = await import('../services/campaigns/campaignResults.js');
   const { CampaignModel, CampaignRecipientModel } = await import('../models/campaign.model.js');
   const { EmailThreadModel } = await import('../models/emailThread.model.js');
-  const { ScheduleEventModel } = await import('../models/scheduleEvent.model.js');
+  const { VisitRequestModel } = await import('../models/visit.model.js');
 
   console.log('\nCampaign results:\n');
   const H = 3_600_000;
@@ -47,7 +47,7 @@ export async function runResultsTests(check: Check): Promise<void> {
       ...(p.opened === false ? {} : { openedAt: new Date(t0.getTime() + H), opens: 1 }),
       ...(p.clicks.length ? { clicks: p.clicks.length, clickedAt: new Date(t0.getTime() + H), clickLog: p.clicks.map((url) => ({ url, at: new Date(t0.getTime() + H) })) } : {}),
     });
-    if (p.booked) await ScheduleEventModel.create({ title: 'Demo', type: 'demo', start: new Date(Date.now() + 24 * H), end: new Date(Date.now() + 25 * H), contactEmail: p.email, source: 'booking' });
+    if (p.booked) await VisitRequestModel.create({ name: 'Booker', email: p.email, city: 'Chennai', state: 'Tamil Nadu', source: 'interest_page', status: 'waiting' });
   }
 
   try {
@@ -68,7 +68,7 @@ export async function runResultsTests(check: Check): Promise<void> {
       const looker = (await EmailThreadModel.findOne({ contactEmail: 'looker@uni.test' }).lean()) as any;
       assert.equal(looker.status, 'draft');
       assert.equal(looker.draftType, 'follow_up_1');
-      assert.match(looker.draftBody, /none of the demo times suited you/);
+      assert.match(looker.draftBody, /reply with your city/);
       assert.equal(((await EmailThreadModel.findOne({ contactEmail: 'booker@uni.test' }).lean()) as any).status, 'open', 'the booker is left alone');
       assert.equal(await r.nudgeNonBookers(cid), 0, 'not twice');
     });
@@ -84,6 +84,6 @@ export async function runResultsTests(check: Check): Promise<void> {
     await CampaignModel.deleteOne({ _id: cid });
     await CampaignRecipientModel.deleteMany({ campaignId: cid });
     await EmailThreadModel.deleteMany({ _id: { $in: threadIds } });
-    await ScheduleEventModel.deleteMany({ contactEmail: 'booker@uni.test' });
+    await VisitRequestModel.deleteMany({ email: 'booker@uni.test' });
   }
 }

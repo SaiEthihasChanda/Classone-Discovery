@@ -8,7 +8,9 @@
  */
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { initializeApp, type FirebaseApp } from 'firebase/app';
-import { GoogleAuthProvider, getAuth, onAuthStateChanged, signInWithPopup, signOut as fbSignOut, type User } from 'firebase/auth';
+import { Capacitor } from '@capacitor/core';
+import { FirebaseAuthentication } from '@capacitor-firebase/authentication';
+import { GoogleAuthProvider, getAuth, onAuthStateChanged, signInWithCredential, signInWithPopup, signOut as fbSignOut, type User } from 'firebase/auth';
 import { api, ApiError, setTokenProvider, type Me } from '../api/client';
 
 const config = {
@@ -82,7 +84,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (!fb) return;
     setError(null);
     try {
-      await signInWithPopup(getAuth(fb), new GoogleAuthProvider());
+      if (Capacitor.isNativePlatform()) {
+        // In the Android app: Google's own account picker inside the app, no browser round trip.
+        const r = await FirebaseAuthentication.signInWithGoogle({ skipNativeAuth: true });
+        if (!r.credential?.idToken) throw new Error('Google sign-in returned no token');
+        await signInWithCredential(getAuth(fb), GoogleAuthProvider.credential(r.credential.idToken));
+      } else {
+        await signInWithPopup(getAuth(fb), new GoogleAuthProvider());
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Sign-in failed');
     }

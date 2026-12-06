@@ -1,0 +1,26 @@
+{
+  "name": "ClassOne Discovery",
+  "short_name": "Discovery",
+  "description": "Class One Systems’ sales app: finding the researchers who need our instruments.",
+  "start_url": "/home",
+  "display": "standalone",
+  "background_color": "#F7F8FA",
+  "theme_color": "#16265C",
+  "icons": [
+    {
+      "src": "/brand/app-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/brand/app-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/brand/app-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

@@ -5,7 +5,7 @@
  * feature gets consistent error messages instead of each fetch call inventing
  * its own handling.
  */
-import type { CampaignResults, BookingSettings, EventInput, FieldPerson, PublicBooking, ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport,
+import type { Conference, ConferenceCapture, InterestDetails, RequestAction, RequestStatus, Trip, VisitPool, VisitRequest, VisitSettings, CampaignResults,  EventInput, FieldPerson,  ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport,
   AudiencePreview,
   Campaign,
   CampaignAudience,
@@ -122,7 +122,16 @@ export async function openApiFile(url: string, opts: { download?: boolean; fallb
 
 export type Role = 'admin' | 'sales' | 'viewer' | 'pending';
 
+export interface MailboxStatus {
+  available: boolean;
+  connected: boolean;
+  shared: boolean;
+  gmailAddress?: string;
+  error?: string;
+}
+
 export interface Me {
+  mailbox?: MailboxStatus | null;
   uid: string;
   email: string;
   name?: string;
@@ -210,6 +219,13 @@ export interface CreateLeadPayload {
 }
 
 export const api = {
+  conferenceForm: (token: string) => request<{ name: string; venue?: string; city?: string; open: boolean }>(`/public/conference/${encodeURIComponent(token)}`),
+  submitConferenceForm: (token: string, b: Record<string, unknown>) => request<{ ok: true }>(`/public/conference/${encodeURIComponent(token)}`, { method: 'POST', body: JSON.stringify(b) }),
+  conferences: () => request<{ items: Conference[] }>('/conferences'),
+  createConference: (b: Record<string, unknown>) => request<Conference>('/conferences', { method: 'POST', body: JSON.stringify(b) }),
+  updateConference: (id: string, b: Record<string, unknown>) => request<Conference>(`/conferences/${id}`, { method: 'PUT', body: JSON.stringify(b) }),
+  conferenceCaptures: (id: string) => request<{ items: ConferenceCapture[] }>(`/conferences/${id}/captures`),
+  captureConference: (id: string, b: Record<string, unknown>) => request<{ leadId: string; created: boolean; status: string }>(`/conferences/${id}/captures`, { method: 'POST', body: JSON.stringify(b) }),
   health: () => request<{ status: string; dependencies: Record<string, string> }>('/health'),
 
   activityLog: (q: { text?: string; actor?: string; kind?: 'people' | 'system'; from?: string; to?: string; before?: string; limit?: number }) => {
@@ -226,11 +242,22 @@ export const api = {
     request<ScheduleEvent>(`/schedules/events/${id}/${step}`, { method: 'POST', body: JSON.stringify(p) }),
   fieldBoard: (date?: string) => request<{ people: FieldPerson[] }>(`/schedules/board${date ? `?date=${date}` : ''}`),
   schedulePeople: () => request<{ people: Array<{ email: string; name: string; role: string }> }>('/schedules/people'),
-  bookingSettings: () => request<{ settings: BookingSettings; slots: number }>('/schedules/booking'),
-  setBookingSettings: (patch: Partial<BookingSettings>) => request<BookingSettings>('/schedules/booking', { method: 'PUT', body: JSON.stringify(patch) }),
-  publicBooking: () => request<PublicBooking>('/public/booking'),
-  book: (b: { start: string; name: string; email: string; institution?: string; phone?: string; message?: string; website?: string }) =>
-    request<{ ok: true; start?: string; end?: string; mode?: string }>('/public/booking', { method: 'POST', body: JSON.stringify(b) }),
+  // Visits by place
+  visitPools: () => request<{ pools: VisitPool[]; ready: Array<{ key: string; name: string; reason: string; count: number }>; settings: VisitSettings }>('/visits/pools'),
+  setVisitSettings: (patch: Partial<VisitSettings>) => request<VisitSettings>('/visits/settings', { method: 'PUT', body: JSON.stringify(patch) }),
+  visitRequests: (q: { status?: string; search?: string; leadId?: string } = {}) => request<{ items: VisitRequest[] }>(`/visits/requests?${new URLSearchParams(Object.entries(q).filter(([, v]) => v) as Array<[string, string]>)}`),
+  addVisitRequest: (d: InterestDetails & { via: 'phone' | 'app'; note?: string }) => request<VisitRequest>('/visits/requests', { method: 'POST', body: JSON.stringify(d) }),
+  visitAction: (id: string, b: { action: RequestAction; via: 'phone' | 'app' | 'email'; note?: string; sendEmail?: boolean; preferredWeeks?: string; details?: InterestDetails }) => request<VisitRequest>(`/visits/requests/${id}/action`, { method: 'POST', body: JSON.stringify(b) }),
+  visitStep: (id: string, step: 'check-in' | 'check-out', p: { lat?: number; lng?: number; accuracy?: number; note?: string }) => request<VisitRequest>(`/visits/requests/${id}/${step}`, { method: 'POST', body: JSON.stringify(p) }),
+  trips: () => request<{ items: Trip[] }>('/visits/trips'),
+  myTrips: () => request<{ items: Trip[] }>('/visits/trips?mine=1'),
+  trip: (id: string) => request<Trip>(`/visits/trips/${id}`),
+  createTrip: (b: { requestIds: string[]; startDate: string; endDate: string; assignee: string; title?: string; notes?: string }) => request<Trip>('/visits/trips', { method: 'POST', body: JSON.stringify(b) }),
+  tripOp: (id: string, op: 'invite' | 'remind' | 'finish' | 'cancel' | 'add', body: Record<string, unknown> = {}) => request<Trip & { sent?: number }>(`/visits/trips/${id}/${op}`, { method: 'POST', body: JSON.stringify(body) }),
+  logCall: (leadId: string, note: string) => request<{ ok: true }>('/visits/calls', { method: 'POST', body: JSON.stringify({ leadId, note }) }),
+  registerInterest: (b: InterestDetails & { lat?: number; lng?: number; website?: string }) => request<{ ok: true }>('/public/interest', { method: 'POST', body: JSON.stringify(b) }),
+  visitReplyInfo: (t: string) => request<{ name: string; institution?: string; city?: string; dates: string; status: RequestStatus }>(`/public/visit-reply?t=${encodeURIComponent(t)}`),
+  visitReply: (t: string, answer: 'yes' | 'no', note?: string) => request<{ ok: true; status: RequestStatus }>('/public/visit-reply', { method: 'POST', body: JSON.stringify({ t, answer, note }) }),
   sendWeeklySummary: () => request<{ sent: boolean }>('/dashboard/weekly-summary', { method: 'POST' }),
   dashboard: (range: DashboardRange = '30') => request<DashboardData>(`/dashboard?range=${range}`),
 
@@ -257,6 +284,8 @@ export const api = {
   leadBrandOptions: () => request<{ items: BrandOption[] }>('/leads/brand-options'),
 
   me: () => request<Me>('/me'),
+  connectMailbox: () => request<{ url: string }>('/mailbox/connect', { method: 'POST', body: JSON.stringify({ returnTo: window.location.origin }) }),
+  disconnectMailbox: () => request<{ ok: boolean }>('/mailbox/disconnect', { method: 'POST', body: '{}' }),
   outreachConfig: () => request<OutreachConfig>('/settings/outreach'),
   listUsers: () => request<{ items: AppUser[] }>('/users'),
   setUserRole: (uid: string, role: Role) =>

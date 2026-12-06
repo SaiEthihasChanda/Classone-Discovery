@@ -124,7 +124,7 @@ AUTH_BLOCK=""
 if [[ -n "${BASIC_AUTH_USER:-}" && -n "${BASIC_AUTH_PASSWORD:-}" ]]; then
   HASH=$(caddy hash-password --plaintext "$BASIC_AUTH_PASSWORD")
   # Links that people outside the team open (campaign tracking, "Review & send", demo booking) skip the password.
-  AUTH_BLOCK="@private not path /api/public/* /act/* /book/*
+  AUTH_BLOCK="@private not path /api/public/* /act/* /book /book/* /visit/*
 	basic_auth @private {
 		$BASIC_AUTH_USER $HASH
 	}"

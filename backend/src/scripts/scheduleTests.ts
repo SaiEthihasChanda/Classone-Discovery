@@ -1,4 +1,4 @@
-/** Tests for Schedules: calendar events, field visits, the board, and demo booking (services/schedules). */
+/** Tests for Schedules: calendar events, field visits and the board (services/schedules). */
 import assert from 'node:assert/strict';
 
 type Check = (name: string, fn: () => Promise<void> | void) => Promise<void>;
@@ -77,47 +77,11 @@ export async function runScheduleTests(check: Check, base = 'http://localhost:49
       assert.equal(s.displayStatus({ status: 'scheduled', end: new Date(Date.now() - 2 * H), type: 'meeting' }), 'scheduled');
     });
 
-    await check('booking: slots follow the settings, leave out busy time and the notice period', async () => {
-      await s.setBookingSettings({ enabled: true, days: [0, 1, 2, 3, 4, 5, 6], startTime: '00:00', endTime: '23:30', durationMinutes: 30, bufferMinutes: 0, noticeHours: 2, horizonDays: 2, assignee: exec });
-      const slots = await s.freeSlots();
-      assert.ok(slots.length > 20);
-      assert.ok(slots.every((x) => new Date(x.start).getTime() >= Date.now() + 2 * H - 60_000), 'nothing inside the notice period');
-      const busy = await s.createEvent({ title: 'Busy', type: 'blocked', start: new Date(slots[3]!.start), end: new Date(slots[5]!.end), assignee: exec });
-      const after = await s.freeSlots();
-      assert.ok(!after.some((x) => x.start === slots[4]!.start), 'busy time is not offered');
-      await s.deleteEvent(busy.id);
-    });
-
-    await check('a booking becomes a demo linked to the lead, with a confirmation in Conversations; a taken slot is refused', async () => {
-      const slot = (await s.freeSlots())[0]!;
-      const e = await s.book({ start: slot.start, name: 'Dr. Visit Varma', email: 'Visit.Varma@uni.test', institution: 'NIT Schedules', message: 'Show me EIS' });
-      assert.equal(e.type, 'demo');
-      assert.equal(e.source, 'booking');
-      assert.equal(e.leadId, lead.id);
-      assert.equal(e.assignee, exec);
-      const thread = (await EmailThreadModel.findOne({ contactEmail: 'visit.varma@uni.test', subjectLine: /Your demo/ }).lean()) as any;
-      assert.ok(thread, 'confirmation on a conversation');
-      assert.equal(thread.messages[0].type, 'manual');
-      assert.equal(thread.followUp.nextCheckAt, undefined, 'no follow-ups on a confirmation');
-      await assert.rejects(() => s.book({ start: slot.start, name: 'Someone', email: 'someone@uni.test' }), /just taken/);
-    });
-
-    await check('the public booking page: closed when switched off; the honeypot drops bots silently', async () => {
-      const open = (await (await fetch(`${base}/public/booking`)).json()) as { open: boolean; slots: unknown[] };
-      assert.equal(open.open, true);
-      const bot = await fetch(`${base}/public/booking`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ start: new Date().toISOString(), name: 'Bot', email: 'bot@spam.test', website: 'http://spam' }) });
-      assert.equal(bot.status, 201);
-      assert.equal(await ScheduleEventModel.countDocuments({ contactEmail: 'bot@spam.test' }), 0);
-      await s.setBookingSettings({ enabled: false });
-      assert.deepEqual(await s.freeSlots(), []);
-      await assert.rejects(() => s.book({ start: new Date().toISOString(), name: 'X', email: 'x@uni.test' }), /not open/);
-    });
   } finally {
     setEmailTransport(null);
     await ScheduleEventModel.deleteMany({ $or: [{ assignee: exec }, { contactEmail: { $in: ['visit.varma@uni.test', 'bot@spam.test'] } }] });
     await EmailThreadModel.deleteMany({ contactEmail: 'visit.varma@uni.test' });
     await AppUserModel.deleteOne({ uid: 'sched-exec' });
     await repositories.leads.deleteById(lead.id);
-    await SystemStateModel.deleteOne({ key: 'bookingSettings' });
   }
 }

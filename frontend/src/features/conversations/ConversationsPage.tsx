@@ -14,6 +14,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api } from '../../api/client';
+import { LeadVisitButtons } from '../visits/LeadVisits';
 import { useAuth } from '../../auth/AuthProvider';
 import { ErrorBanner, Loading, ScorePill, StatusBadge, relativeTime, shortInstitute } from '../../components/common';
 import { Icon, Modal, Segmented } from '../../components/ui';
@@ -439,7 +440,7 @@ function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => v
               <div className="person-card-top">
                 <Avatar name={p.name} email={p.email} size={42} />
                 <div style={{ minWidth: 0 }}>
-                  <strong className="person-name">{p.name}</strong>
+                  <strong className="person-name">{p.name}</strong>{p.team && <span className="badge" style={{ marginLeft: 6 }}>Team</span>}
                   <div className="muted small person-inst">{p.institution ? shortInstitute(p.institution) : p.email}</div>
                 </div>
               </div>
@@ -572,9 +573,12 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
         </div>
         <div className="profile-actions">
           {data.lead ? (
-            <Link className="btn btn-sm" to={`/leads?status=all&open=${data.lead.id}`}>
-              Open lead
-            </Link>
+            <>
+              <Link className="btn btn-sm" to={`/leads?status=all&open=${data.lead.id}`}>
+                Open lead
+              </Link>
+              <LeadVisitButtons lead={{ id: data.lead.id, name: p.name }} onChanged={() => {}} />
+            </>
           ) : (
             can('sales') && (
               <button className="btn btn-sm btn-primary" disabled={busy} onClick={() => void act(() => api.personToLead(p.email))}>

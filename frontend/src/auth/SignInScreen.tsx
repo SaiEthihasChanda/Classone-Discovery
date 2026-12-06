@@ -7,8 +7,9 @@ export function SignInScreen() {
   return (
     <div className="auth-screen">
       <div className="auth-card">
-        <img src="/classone-logo.png" alt="Class One Systems" className="auth-logo" />
+        <img src="/brand/app-icon.svg" alt="" className="auth-logo" />
         <h1>ClassOne Discovery</h1>
+        <p className="auth-by">by Class One Systems</p>
 
         {status === 'loading' && <p className="muted">Checking your sign-in…</p>}
 

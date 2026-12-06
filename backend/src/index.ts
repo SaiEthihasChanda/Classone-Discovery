@@ -21,6 +21,7 @@ import { startWeeklySummary, stopWeeklySummary } from './services/reports/weekly
 import { startReengage, stopReengage } from './services/email/reengage.js';
 import { startScheduleJobs, stopScheduleJobs } from './services/schedules/scheduleService.js';
 import { startFundingAlerts, stopFundingAlerts } from './services/funding/fundingAlerts.js';
+import { startVisitJobs, stopVisitJobs } from './services/visits/visitService.js';
 import { getAiProvider } from './services/ai/enrichmentService.js';
 
 async function main(): Promise<void> {
@@ -55,6 +56,8 @@ async function main(): Promise<void> {
   startScheduleJobs();
   // Sundays: new grants spotted on leads' papers → congratulations notes drafted for approval.
   startFundingAlerts();
+  // Hourly: areas with enough people waiting for a visit (or waiting too long) → planners emailed.
+  startVisitJobs();
   // The Prospects conveyor and its scheduled runs. Off with FLOW_ENGINE=off (e.g. a second instance).
   if (process.env.FLOW_ENGINE !== 'off') {
     await startFlowEngine();
@@ -74,6 +77,7 @@ async function main(): Promise<void> {
     stopReengage();
     stopScheduleJobs();
     stopFundingAlerts();
+    stopVisitJobs();
     stopFlowEngine();
     stopScheduleTicker();
     stopRunNotifier();

@@ -25,10 +25,10 @@ export function oauthClient() {
   return client;
 }
 
-async function buildRawMessage(message: EmailMessage, messageId: string): Promise<string> {
+async function buildRawMessage(message: EmailMessage, messageId: string, own?: { address: string; name?: string }): Promise<string> {
   const mail = new MailComposer({
     messageId,
-    from: `"${env.EMAIL_FROM_NAME}" <${env.EMAIL_FROM_ADDRESS}>`,
+    from: own ? `"${own.name ?? own.address}" <${own.address}>` : `"${env.EMAIL_FROM_NAME}" <${env.EMAIL_FROM_ADDRESS}>`,
     to: message.to,
     subject: message.subject,
     text: message.text,
@@ -45,13 +45,16 @@ async function buildRawMessage(message: EmailMessage, messageId: string): Promis
 export class GmailTransport implements EmailTransport {
   readonly name = 'gmail' as const;
 
+  /** Without options: the shared mailbox from .env. With them: one person's own Gmail. */
+  constructor(private readonly own?: { auth: () => ReturnType<typeof oauthClient>; address: string; name?: string }) {}
+
   async send(message: EmailMessage): Promise<EmailSendResult> {
-    const auth = oauthClient();
+    const auth = this.own ? this.own.auth() : oauthClient();
     const gmail = google.gmail({ version: 'v1', auth });
     // Our own Message-ID, so the next message's In-Reply-To can point at it even if reading it back fails.
-    const domain = env.EMAIL_FROM_ADDRESS.split('@')[1] ?? 'classone.local';
+    const domain = (this.own?.address ?? env.EMAIL_FROM_ADDRESS).split('@')[1] ?? 'classone.local';
     const ourMessageId = `<${randomUUID()}@${domain}>`;
-    const raw = await buildRawMessage(message, ourMessageId);
+    const raw = await buildRawMessage(message, ourMessageId, this.own);
     const response = await gmail.users.messages.send({ userId: 'me', requestBody: { raw, ...(message.threadId ? { threadId: message.threadId } : {}) } });
     const id = response.data.id ?? '';
     // Gmail may rewrite Message-ID; read back the one it actually sent (needs the read scope — best effort).

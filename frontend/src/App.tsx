@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { NavLink, Navigate, Route, Routes, useLocation, useParams } from 'react-router-dom';
 import { HomePage } from './features/home/HomePage';
 import { ProspectsPage } from './features/prospects/ProspectsPage';
@@ -8,10 +8,12 @@ import { ConversationsPage } from './features/conversations/ConversationsPage';
 import { SendDraftPage } from './features/conversations/SendDraftPage';
 import { CampaignsPage } from './features/campaigns/CampaignsPage';
 import { SchedulesPage } from './features/schedules/SchedulesPage';
-import { BookingPage } from './features/schedules/BookingPage';
+import { InterestPage } from './features/visits/InterestPage';
+import { VisitReplyPage } from './features/visits/VisitReplyPage';
 import { AdminPage } from './features/admin/AdminPage';
 import { useAuth } from './auth/AuthProvider';
 import { SignInScreen } from './auth/SignInScreen';
+import { ConnectGmailScreen } from './auth/ConnectGmailScreen';
 import { Icon } from './components/ui';
 import { api } from './api/client';
 import { AnimatePresence, MotionConfig, motion, pageMotion, softSpring } from './components/motion';
@@ -56,8 +58,11 @@ function Sidebar() {
   return (
     <nav className="sidebar">
       <div className="sidebar-brand">
-        <img src="/classone-logo.png" alt="Class One Systems" />
-        <span>Discovery</span>
+        <img src="/brand/mark-navy.svg" alt="" />
+        <span className="brand-name">
+          <small>ClassOne</small>
+          <b>Discovery</b>
+        </span>
       </div>
       {items.map((item) => (
         <NavLink key={item.to} to={item.to} className={({ isActive }) => `nav-link${isActive ? ' active' : ''}`} title={item.label}>
@@ -100,14 +105,25 @@ function Sidebar() {
   );
 }
 
+/** Salespeople and admins read and send from their own Gmail; viewers, and servers without Google set up, do not need one. */
+function needsMailbox(me: ReturnType<typeof useAuth>['me'], skipped: boolean): boolean {
+  const m = me?.mailbox;
+  return Boolean(m && m.available && !m.connected && !skipped && (me?.role === 'sales' || me?.role === 'admin'));
+}
+
 export function App() {
-  const { status } = useAuth();
+  const { status, me } = useAuth();
+  const [skipped, setSkipped] = useState(() => sessionStorage.getItem('skipMailbox') === '1');
   const { pathname } = useLocation();
   // "Review & send" links from team emails work without signing in (the signed link is the permission).
   if (pathname.startsWith('/act/send')) return <SendDraftPage />;
-  // The public demo-booking page: for customers, no sign-in.
-  if (pathname === '/book' || pathname.startsWith('/book/')) return <BookingPage />;
+  // Public pages for customers, no sign-in: register interest in a visit (/book, kept from the old
+  // booking page so existing links work), and answering whether they can meet on a trip's date.
+  if (pathname === '/book' || pathname.startsWith('/book/') || pathname === '/interest') return <InterestPage />;
+  if (pathname.startsWith('/visit/reply')) return <VisitReplyPage />;
   if (status !== 'ready') return <SignInScreen />;
+  // First sign-in (or after disconnecting): ask for permission to read and send from their own Gmail.
+  if (needsMailbox(me, skipped)) return <ConnectGmailScreen onSkip={() => { sessionStorage.setItem('skipMailbox', '1'); setSkipped(true); }} />;
 
   return (
     // Card animations follow the OS "reduce motion" setting.

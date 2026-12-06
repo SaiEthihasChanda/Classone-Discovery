@@ -285,6 +285,9 @@ export async function buildAlerts(now = new Date(), overdueBefore = new Date(now
       to: `/campaigns?id=${String(l._id)}`,
     });
   }
+  const { readyAreas } = await import('../visits/visitService.js');
+  const areas = await readyAreas(now);
+  if (areas.length) out.push({ level: 'info', title: `${areas.length === 1 ? `${areas[0]!.name} is` : `${areas.length} areas are`} ready for a visit trip`, detail: areas.slice(0, 3).map((a) => `${a.name}: ${a.reason}`).join(' · '), to: '/schedules?view=requests' });
   const { recentFundingCount } = await import('../funding/fundingAlerts.js');
   const funded = await recentFundingCount(7);
   if (funded) out.push({ level: 'info', title: `${funded} ${funded === 1 ? 'person' : 'people'} got new funding this week`, detail: 'A congratulations note is drafted for each, waiting in Conversations → Needs you.', to: '/leads?status=all&newFunding=1' });

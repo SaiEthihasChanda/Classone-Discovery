@@ -52,6 +52,8 @@ export async function buildWeeklySummary(now = new Date()): Promise<{ subject: s
   const since = new Date(now.getTime() - 7 * DAY);
   const enquiries = await InboundEmailModel.countDocuments({ gmailId: /^enquiry:/, status: 'processed', receivedAt: { $gte: since } });
   const launches = (await ProductLaunchModel.find({ detectedAt: { $gte: since } }, { productName: 1, status: 1, recipients: 1 }).lean()) as Array<{ productName?: string; status: string; recipients?: number }>;
+  const { visitStats } = await import('../visits/visitService.js');
+  const v = await visitStats(since, now);
   const h = d.headline;
   const o = d.outreach;
   const link = `${env.appUrl}/home`;
@@ -90,6 +92,7 @@ ${tile('People in the CRM', num(h.inCrm.value))}
     o.campaigns.length
       ? section('Campaigns', table(['Campaign', 'Sent', 'Opened', 'Clicked', 'Replied'], o.campaigns.map((c) => [esc(c.name), num(c.sent), num(c.opened ?? 0), num(c.clicked ?? 0), num(c.replied)])))
       : '',
+    section('Visits', `<p style="margin:0">${num(v.newRequests)} new visit request${v.newRequests === 1 ? '' : 's'} · ${num(v.trips)} trip${v.trips === 1 ? '' : 's'} started · ${num(v.met)} ${v.met === 1 ? 'person' : 'people'} met · ${num(v.waiting)} waiting for a visit.</p>`),
     launches.length ? section('New products on the website', list(launches.map((l) => `${esc(l.productName ?? 'Product')} — ${l.status === 'ready' ? `announcement for ${l.recipients ?? 0} people` : esc(l.status)}`))) : '',
     d.team.length
       ? section(

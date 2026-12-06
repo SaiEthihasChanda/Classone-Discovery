@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { LeadVisitButtons, LeadVisitHistory } from '../visits/LeadVisits';
 import { Link } from 'react-router-dom';
 import { Drawer, Tabs } from '../../components/ui';
 import { useAuth } from '../../auth/AuthProvider';
@@ -23,6 +24,7 @@ type LeadTab = 'overview' | 'research' | 'instruments' | 'funding' | 'emails';
  * `onChanged` lets the list behind it refresh after an approve, send or edit.
  */
 export function LeadRecord({ id, onClose, onChanged }: { id: string; onClose: () => void; onChanged?: () => void }) {
+  const [visitTick, setVisitTick] = useState(0);
   const { can } = useAuth();
   const [tab, setTab] = useState<LeadTab>('overview');
   const [expanded, setExpanded] = useState(false);
@@ -334,6 +336,7 @@ export function LeadRecord({ id, onClose, onChanged }: { id: string; onClose: ()
             </>
           )}
           <span style={{ flex: 1 }} />
+          <LeadVisitButtons lead={{ id: lead.id, name: lead.person.name }} onChanged={() => setVisitTick((n) => n + 1)} />
           {can('sales') && enrichButton}
           {can('sales') && backfillButton}
           {can('admin') && (
@@ -561,6 +564,7 @@ export function LeadRecord({ id, onClose, onChanged }: { id: string; onClose: ()
       )}
       {tab === 'overview' && (
         <div style={{ display: 'grid', gap: 28 }}>
+          <LeadVisitHistory leadId={lead.id} tick={visitTick} />
           <section className="card card-pad">
             <h2 className="section-title">Contact</h2>
             <dl className="kv">

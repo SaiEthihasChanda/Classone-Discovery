@@ -7,13 +7,15 @@ import { Link } from 'react-router-dom';
 import { api } from '../../api/client';
 import { useAuth } from '../../auth/AuthProvider';
 import { ErrorBanner, Loading } from '../../components/common';
-import type { ScheduleEvent } from '../../types';
+import type { ScheduleEvent, Trip } from '../../types';
+import { TripDayCard } from '../visits/TripDayCard';
 import { StatusPill } from './SchedulesPage';
 import { currentPosition, fmtDayTime, fmtTime, mapSearch, sameDay } from './scheduleUtils';
 
 export function MyVisits() {
   const { me } = useAuth();
   const [events, setEvents] = useState<ScheduleEvent[] | null>(null);
+  const [trips, setTrips] = useState<Trip[]>([]);
   const [error, setError] = useState<string | null>(null);
   const load = useCallback(() => {
     if (!me?.email) return;
@@ -21,20 +23,45 @@ export function MyVisits() {
     from.setHours(0, 0, 0, 0);
     void api
       .scheduleEvents({ from: from.toISOString(), to: new Date(from.getTime() + 8 * 86_400_000).toISOString(), assignee: me.email })
-      .then((r) => (setEvents(r.events.filter((e) => e.status !== 'cancelled' && e.type !== 'blocked')), setError(null)))
+      // A trip has its own card below, so its calendar entry is not repeated.
+      .then((r) => (setEvents(r.events.filter((e) => e.status !== 'cancelled' && e.type !== 'blocked' && !e.tripId)), setError(null)))
       .catch((e) => setError(e instanceof Error ? e.message : 'Could not load your visits'));
+    void api.myTrips().then((r) => setTrips(r.items.filter((t) => t.status !== 'cancelled' && t.status !== 'done'))).catch(() => {});
   }, [me?.email]);
   useEffect(load, [load]);
 
   if (!events) return error ? <ErrorBanner message={error} /> : <Loading />;
+  const now = Date.now();
+  const tripsNow = trips.filter((t) => new Date(t.startDate).getTime() - 86_400_000 < now);
+  const tripsLater = trips.filter((t) => !tripsNow.includes(t));
   const today = events.filter((e) => sameDay(new Date(e.start), new Date()));
   const later = events.filter((e) => !sameDay(new Date(e.start), new Date()));
 
   return (
     <div className="my-visits">
       {error && <ErrorBanner message={error} />}
-      <h3 className="section-title">Today</h3>
-      {!today.length ? <p className="muted">Nothing assigned to you today.</p> : today.map((e) => <VisitCard key={e.id} e={e} onChanged={load} />)}
+      {tripsNow.length > 0 && (
+        <>
+          <h3 className="section-title">Your trip</h3>
+          {tripsNow.map((t) => (
+            <TripDayCard key={t.id} trip={t} onChanged={load} />
+          ))}
+        </>
+      )}
+      <h3 className="section-title" style={tripsNow.length ? { marginTop: 24 } : undefined}>
+        Today
+      </h3>
+      {!today.length ? <p className="muted">No other appointments today.</p> : today.map((e) => <VisitCard key={e.id} e={e} onChanged={load} />)}
+      {tripsLater.length > 0 && (
+        <>
+          <h3 className="section-title" style={{ marginTop: 24 }}>
+            Trips coming up
+          </h3>
+          {tripsLater.map((t) => (
+            <TripDayCard key={t.id} trip={t} onChanged={load} />
+          ))}
+        </>
+      )}
       {later.length > 0 && (
         <>
           <h3 className="section-title" style={{ marginTop: 24 }}>

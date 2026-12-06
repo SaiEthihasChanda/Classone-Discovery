@@ -13,6 +13,43 @@ import { readDraftToken } from '../services/email/replyWatch.js';
 
 export const publicRouter = Router();
 
+// --- Conference visitor form (the link on the stall's QR code; no sign-in) ----------------------------------
+const formHits = new Map<string, number[]>();
+/** At most 20 submissions an hour from one address: enough for a busy stall's shared wifi, not for a bot. */
+function tooMany(ip: string): boolean {
+  const now = Date.now();
+  const hits = (formHits.get(ip) ?? []).filter((t) => now - t < 3_600_000);
+  hits.push(now);
+  formHits.set(ip, hits);
+  return hits.length > 20;
+}
+
+publicRouter.get(
+  '/conference/:token',
+  asyncHandler(async (req, res) => {
+    const { ConferenceModel } = await import('../models/conference.model.js');
+    const c = await ConferenceModel.findOne({ token: String(req.params.token) }, { name: 1, venue: 1, city: 1, active: 1 }).lean();
+    if (!c) throw new ApiError(404, 'This form link is not valid.');
+    res.json({ name: c.name, venue: c.venue, city: c.city, open: Boolean(c.active) });
+  }),
+);
+
+publicRouter.post(
+  '/conference/:token',
+  asyncHandler(async (req, res) => {
+    const { ConferenceModel } = await import('../models/conference.model.js');
+    const { captureSchema, captureVisitor } = await import('../services/conferences/conferenceService.js');
+    // Bots fill every field, including the hidden one.
+    if (req.body?.website) return void res.status(201).json({ ok: true });
+    if (tooMany(req.ip ?? 'unknown')) throw new ApiError(429, 'Too many submissions. Please try again later.');
+    const c = await ConferenceModel.findOne({ token: String(req.params.token) }, { active: 1 }).lean();
+    if (!c) throw new ApiError(404, 'This form link is not valid.');
+    if (!c.active) throw new ApiError(409, 'This form is closed.');
+    await captureVisitor(String(c._id), captureSchema.parse(req.body), 'visitor form');
+    res.status(201).json({ ok: true });
+  }),
+);
+
 // --- Campaign tracking (services/campaigns/tracking.ts) ------------------------------------------------
 const PIXEL = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
 
@@ -74,46 +111,64 @@ publicRouter.post(
   }),
 );
 
-// --- Demo booking (public page /book) ---------------------------------------------------------------
-const bookings = new Map<string, number[]>();
-/** At most 5 bookings per address per hour — enough for a person, not for a script. */
-function allowBooking(ip: string): boolean {
+// --- Register interest (public page /book) and visit replies (/visit/reply) ------------------------------
+const recent = new Map<string, number[]>();
+/** At most 5 submissions per address per hour — enough for a person, not for a script. */
+function allow(ip: string): boolean {
   const now = Date.now();
-  const recent = (bookings.get(ip) ?? []).filter((t) => now - t < 3_600_000);
-  if (recent.length >= 5) return false;
-  bookings.set(ip, [...recent, now]);
+  const r = (recent.get(ip) ?? []).filter((t) => now - t < 3_600_000);
+  if (r.length >= 5) return false;
+  recent.set(ip, [...r, now]);
   return true;
 }
 
-publicRouter.get(
-  '/booking',
-  asyncHandler(async (_req, res) => {
-    const { getBookingSettings, freeSlots } = await import('../services/schedules/scheduleService.js');
-    const s = await getBookingSettings();
-    res.json({ open: s.enabled, title: s.title, intro: s.intro, durationMinutes: s.durationMinutes, mode: s.mode, slots: await freeSlots(new Date(), s) });
-  }),
-);
-
 publicRouter.post(
-  '/booking',
+  '/interest',
   asyncHandler(async (req, res) => {
     const { z } = await import('zod');
-    const body = z
+    const b = z
       .object({
-        start: z.string().min(10).max(40),
         name: z.string().trim().min(2).max(120),
         email: z.string().trim().email().max(200),
-        institution: z.string().trim().max(200).optional(),
         phone: z.string().trim().max(40).optional(),
-        message: z.string().trim().max(2000).optional(),
+        institution: z.string().trim().min(2).max(250),
+        department: z.string().trim().max(200).optional(),
+        address: z.string().trim().max(400).optional(),
+        city: z.string().trim().min(2).max(100),
+        state: z.string().trim().min(2).max(100),
+        pincode: z.string().trim().max(12).optional(),
+        lat: z.number().min(-90).max(90).optional(),
+        lng: z.number().min(-180).max(180).optional(),
+        interest: z.string().trim().max(2000).optional(),
+        preferredWeeks: z.string().trim().max(200).optional(),
         /** Honeypot: hidden on the page, so only bots fill it. */
         website: z.string().optional(),
       })
       .parse(req.body ?? {});
-    if (body.website) return void res.status(201).json({ ok: true });
-    if (!allowBooking(req.ip ?? 'unknown')) throw new ApiError(429, 'Too many bookings from here — please email us instead.');
-    const { book } = await import('../services/schedules/scheduleService.js');
-    const e = await book(body);
-    res.status(201).json({ ok: true, start: e.start, end: e.end, mode: e.mode });
+    const { website, ...input } = b;
+    if (website) return void res.status(201).json({ ok: true });
+    if (!allow(req.ip ?? 'unknown')) throw new ApiError(429, 'Too many submissions from here — please email us instead.');
+    const { registerInterest } = await import('../services/visits/visitService.js');
+    await registerInterest(input, 'interest_page', 'web');
+    res.status(201).json({ ok: true });
+  }),
+);
+
+publicRouter.get(
+  '/visit-reply',
+  asyncHandler(async (req, res) => {
+    const { replyPageInfo } = await import('../services/visits/visitService.js');
+    res.json(await replyPageInfo(String(req.query.t ?? '')));
+  }),
+);
+
+publicRouter.post(
+  '/visit-reply',
+  asyncHandler(async (req, res) => {
+    const { z } = await import('zod');
+    const b = z.object({ t: z.string().min(10).max(600), answer: z.enum(['yes', 'no']), note: z.string().trim().max(1000).optional() }).parse(req.body ?? {});
+    const { respondByToken } = await import('../services/visits/visitService.js');
+    const r = await respondByToken(b.t, b.answer, b.note);
+    res.json({ ok: true, status: r.status });
   }),
 );

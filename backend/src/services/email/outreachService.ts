@@ -14,7 +14,7 @@ import type { EmailThread, Lead, MessageType } from '../../types/domain.js';
 import { ContactModel, touchContact } from '../../models/contact.model.js';
 import { logActivity } from '../activity/activityService.js';
 import { draftOutreachEmail } from './outreachDraftService.js';
-import { getEmailTransport, type EmailMessage } from './transports/index.js';
+import { getEmailTransport, getTransportFor, type EmailMessage } from './transports/index.js';
 
 const DRAFT_FIELDS = ['draftType', 'draftSubject', 'draftBody', 'draftModel', 'draftCreatedAt', 'draftIntent'];
 
@@ -185,7 +185,7 @@ export async function sendOnNewThread(thread: EmailThread, input: SendOnThreadIn
 }
 
 export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput): Promise<EmailThread> {
-  const transport = getEmailTransport();
+  const transport = await getTransportFor(thread.mailbox);
   const headerIds = thread.messages.map((m) => m.rfcMessageId).filter((id): id is string => Boolean(id));
   const sent = await transport.send({
     to: input.to,
@@ -243,7 +243,7 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
   );
   // The lead carries a denormalised rollup of its active thread, so list views need no join.
   if (thread.leadId) await repositories.leads.updateById(thread.leadId, { followUpStatusSummary: input.closes ? 'closed' : 'in_progress', activeThreadId: thread.id });
-  await touchContact(input.to, { lastMessageAt: now });
+  if (!thread.team) await touchContact(input.to, { lastMessageAt: now });
   return updated ?? thread;
 }
 

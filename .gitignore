@@ -73,3 +73,6 @@ Motion_as_kit/
 
 # Graph and analysis output
 graphify-out/
+
+frontend/dist-conferences/
+frontend/.firebase/

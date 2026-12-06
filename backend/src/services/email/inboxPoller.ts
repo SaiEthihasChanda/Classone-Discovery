@@ -33,6 +33,10 @@ import { touchContact } from '../../models/contact.model.js';
 import { logActivity } from '../activity/activityService.js';
 import { triageInbound, type TriageResult } from './inboundTriage.js';
 import { oauthClient } from './transports/gmailTransport.js';
+import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
+import { clientForToken } from './mailboxService.js';
+import { isTeamEmail } from './teamMembers.js';
+import { inMailbox, mailboxAddress, mailboxFilter, mailboxKey, sharedMailbox, type MailboxRef } from './mailboxContext.js';
 
 const MAX_ATTEMPTS = 5;
 const DRAFT_FIELDS = ['draftType', 'draftSubject', 'draftBody', 'draftModel', 'draftCreatedAt', 'draftIntent'];
@@ -131,8 +135,28 @@ function parseFrom(header: string): { from: string; fromName?: string } {
 /** Primary tab only: service notifications, newsletters and promotions are not sales conversations. */
 const INBOX_FILTER = '-category:promotions -category:social -category:updates -category:forums';
 
-export function gmailInboxSource(): InboxSource {
-  const gmail = google.gmail({ version: 'v1', auth: oauthClient() });
+/**
+ * Reads one Gmail account. `prefix` namespaces its message ids (Gmail ids are only unique per account), so two
+ * people's mailboxes never collide in the mail records; the shared mailbox keeps plain ids.
+ */
+export function gmailInboxSource(auth: ReturnType<typeof oauthClient> = oauthClient(), prefix = ''): InboxSource {
+  const gmail = google.gmail({ version: 'v1', auth });
+  const inner = gmailSource(gmail);
+  if (!prefix) return inner;
+  const strip = (id: string) => (id.startsWith(prefix) ? id.slice(prefix.length) : id);
+  return {
+    listRecentIds: async () => (await inner.listRecentIds()).map((id) => prefix + id),
+    listSentIds: async () => (await inner.listSentIds!()).map((id) => prefix + id),
+    listIdsBetween: async (folder, after, before, cap) => (await inner.listIdsBetween!(folder, after, before, cap)).map((id) => prefix + id),
+    markRead: (ids) => inner.markRead!(ids.map(strip)),
+    async get(id) {
+      const mail = await inner.get(strip(id));
+      return mail ? { ...mail, gmailId: prefix + mail.gmailId } : null;
+    },
+  };
+}
+
+function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
   return {
     async listRecentIds() {
       // Primary tab only: service notifications, newsletters and promotions are not sales conversations.
@@ -233,16 +257,17 @@ async function createLeadFromMail(mail: RawMail, t: TriageResult, channel?: 'web
 /** The conversation a mail belongs to: its Gmail thread, else (no conversation id) the person's newest open one. */
 async function findThread(gmailThreadId: string | undefined, email: string): Promise<EmailThread | null> {
   if (gmailThreadId) {
-    const t = await EmailThreadModel.findOne({ providerThreadId: gmailThreadId }).sort({ updatedAt: -1 }).lean();
+    const t = await EmailThreadModel.findOne({ providerThreadId: gmailThreadId, ...mailboxFilter() }).sort({ updatedAt: -1 }).lean();
     if (t) return repositories.threads.findById(String(t._id));
     return null; // a fresh Gmail conversation gets its own thread, so answers go back into it
   }
-  const t = await EmailThreadModel.findOne({ $or: [{ contactEmail: email }, { leadEmailSnapshot: email }], status: { $ne: 'closed' } }).sort({ updatedAt: -1 }).lean();
+  const t = await EmailThreadModel.findOne({ $and: [{ $or: [{ contactEmail: email }, { leadEmailSnapshot: email }] }, mailboxFilter()], status: { $ne: 'closed' } }).sort({ updatedAt: -1 }).lean();
   return t ? repositories.threads.findById(String(t._id)) : null;
 }
 
 async function newThread(email: string, name: string | undefined, lead: Lead | null, mail: RawMail, status: EmailThread['status']): Promise<EmailThread> {
   return repositories.threads.create({
+    mailbox: mailboxKey(),
     leadId: lead?.id,
     contactEmail: email,
     contactName: lead?.person.name ?? name,
@@ -282,12 +307,39 @@ const ACTION_LABEL = {
 } as const;
 
 /** Handles one incoming mail end to end. Throws on failure (the caller records it for a retry). */
+/**
+ * Mail between teammates (people who sign in here): shown in Conversations as a Team conversation, but it is
+ * not a lead, is never triaged or answered by the AI, never waits on a reply and never gets follow-ups.
+ */
+async function recordTeamMail(mail: RawMail, direction: 'inbound' | 'outbound', other: string, otherName?: string): Promise<void> {
+  let thread = await findThread(mail.gmailThreadId, other);
+  if (!thread) thread = await newThread(other, otherName, null, mail, 'replied');
+  await repositories.threads.appendMessage(thread.id, {
+    messageId: mail.gmailId,
+    direction,
+    type: direction === 'inbound' ? 'reply' : 'manual',
+    subject: mail.subject || '(no subject)',
+    bodyText: mail.bodyText || '(empty)',
+    sentAt: mail.receivedAt,
+    rfcMessageId: mail.rfcMessageId,
+    ...(direction === 'inbound' ? { fromAddress: mail.from } : { draftedBy: 'human' as const, sentBy: 'gmail' }),
+    attachments: mail.attachments?.length ? mail.attachments : undefined,
+    ...(direction === 'inbound' && mail.unread === false ? { readAt: mail.receivedAt } : {}),
+  });
+  await repositories.threads.updateById(thread.id, { team: true, status: 'replied', providerThreadId: thread.providerThreadId ?? mail.gmailThreadId, contactEmail: thread.contactEmail ?? other }, { unset: [...DRAFT_FIELDS, 'awaitingReplySince', 'autoReplyDueAt', 'followUp.nextCheckAt'] });
+  await InboundEmailModel.updateOne(
+    { gmailId: mail.gmailId },
+    { $set: { ...mailFields(mail), from: other, direction, threadId: thread.id, matchedBy: 'contact', action: 'Team conversation', status: 'processed' }, $unset: { error: '' } },
+    { upsert: true },
+  );
+}
+
 export async function processMail(mail: RawMail, opts: { history?: boolean; channel?: 'website' } = {}): Promise<void> {
-  const ours = mail.from === env.EMAIL_FROM_ADDRESS.toLowerCase();
+  const ours = mail.from === mailboxAddress();
   if (ours || mail.internal || NO_REPLY.test(mail.from) || BOUNCE.test(mail.from) || mail.bulk) {
     if (BOUNCE.test(mail.from) && mail.gmailThreadId) {
       // Our mail bounced: close that conversation, the address is bad.
-      await EmailThreadModel.updateOne({ providerThreadId: mail.gmailThreadId }, { $set: { status: 'closed', closedReason: 'bounced' } });
+      await EmailThreadModel.updateOne({ providerThreadId: mail.gmailThreadId, ...mailboxFilter() }, { $set: { status: 'closed', closedReason: 'bounced' } });
     }
     await InboundEmailModel.updateOne(
       { gmailId: mail.gmailId },
@@ -296,6 +348,9 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
     );
     return;
   }
+
+  // A teammate writing to us: kept as an internal conversation, nothing more.
+  if (await isTeamEmail(mail.from)) return recordTeamMail(mail, 'inbound', mail.from, mail.fromName);
 
   // 1. Which conversation and person.
   let thread = await findThread(mail.gmailThreadId, mail.from);
@@ -391,6 +446,11 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
       action = 'none';
     }
     if (lead) await repositories.leads.updateById(lead.id, { followUpStatusSummary: 'in_progress', activeThreadId: thread.id });
+    // Asking for a visit or a demo puts them on the area's waiting list (services/visits).
+    if (triage.intent === 'meeting_request' && opts.channel !== 'website') {
+      const { registerInterest } = await import('../visits/visitService.js');
+      await registerInterest({ leadId: lead?.id, name, email: mail.from, phone: triage.contact.phone, institution: triage.contact.institution, department: triage.contact.department, interest: triage.summary }, 'email', 'email').catch((e) => console.error('[inbox] could not add the visit request:', e instanceof Error ? e.message : e));
+    }
   }
 
   if (!mail.automatic && triage.intent !== 'out_of_office') await stopOtherFollowUps(thread.id, mail.from, lead?.id, now);
@@ -455,7 +515,9 @@ export async function processSentMail(mail: RawMail, opts: { history?: boolean }
   // The header covers the moment between Gmail accepting a send and the app appending it to the thread.
   if (mail.fromApp || (await EmailThreadModel.exists({ 'messages.messageId': mail.gmailId }))) return void (await record({ status: 'ignored', action: 'Sent from the app' }));
   if (mail.internal) return void (await record({ status: 'ignored', action: 'Team notification' }));
-  if (!to || to === env.EMAIL_FROM_ADDRESS.toLowerCase()) return void (await record({ status: 'ignored', action: 'No outside recipient' }));
+  if (!to || to === mailboxAddress()) return void (await record({ status: 'ignored', action: 'No outside recipient' }));
+
+  if (await isTeamEmail(to)) return recordTeamMail(mail, 'outbound', to, mail.toName);
 
   let thread = await findThread(mail.gmailThreadId, to);
   const lead = thread?.leadId ? await repositories.leads.findById(thread.leadId) : await findLeadByEmail(to);
@@ -495,6 +557,7 @@ export async function processSentMail(mail: RawMail, opts: { history?: boolean }
 
 function mailFields(mail: RawMail) {
   return {
+    mailbox: mailboxKey(),
     gmailThreadId: mail.gmailThreadId,
     rfcMessageId: mail.rfcMessageId,
     from: mail.from,
@@ -555,7 +618,7 @@ async function handleIds(source: InboxSource, incoming: string[], sent: string[]
   mails.sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
   for (const mail of mails) {
     try {
-      if (sentSet.has(mail.gmailId) || mail.from === env.EMAIL_FROM_ADDRESS.toLowerCase()) await processSentMail(mail, { history: opts.history });
+      if (sentSet.has(mail.gmailId) || mail.from === mailboxAddress()) await processSentMail(mail, { history: opts.history });
       else await processMail(mail, { history: opts.history });
       processed += 1;
     } catch (error) {
@@ -566,12 +629,15 @@ async function handleIds(source: InboxSource, incoming: string[], sent: string[]
 }
 
 let activeSource: InboxSource | null = null;
+/** Each connected person's mailbox being read, by mailbox key (the shared one included). */
+const boxes = new Map<string, { ref: MailboxRef; source: InboxSource; token?: string; caughtUp: boolean }>();
 
 /** Marks messages read in the mailbox too, when the poller is running with a source that can. Best effort. */
 export async function markReadInMailbox(ids: string[]): Promise<void> {
-  if (!activeSource?.markRead || !ids.length) return;
+  const source = boxes.get(mailboxKey())?.source ?? (mailboxKey() === sharedMailbox() ? activeSource : null);
+  if (!source?.markRead || !ids.length) return;
   try {
-    await activeSource.markRead(ids);
+    await source.markRead(ids);
   } catch (error) {
     console.warn('[inbox] could not mark read in Gmail (needs the gmail.modify permission):', error instanceof Error ? error.message.split('\n')[0] : error);
   }
@@ -612,7 +678,7 @@ export function catchUpWindow(lastSeen: Date | null, now = new Date()): { after:
 }
 
 async function catchUp(source: InboxSource): Promise<void> {
-  const last = (await InboundEmailModel.findOne({}, { receivedAt: 1 }).sort({ receivedAt: -1 }).lean()) as { receivedAt?: Date } | null;
+  const last = (await InboundEmailModel.findOne(mailboxFilter(), { receivedAt: 1 }).sort({ receivedAt: -1 }).lean()) as { receivedAt?: Date } | null;
   const window = catchUpWindow(last?.receivedAt ? new Date(last.receivedAt) : null);
   if (!window || !source.listIdsBetween) return;
   console.log(`[inbox] catching up on mail since ${window.after.toISOString().slice(0, 10)}`);
@@ -685,43 +751,89 @@ export function inboxStatus() {
   return { ...inboxHealth };
 }
 
+/** Adds readers for the shared mailbox and every connected person; drops those that were disconnected. */
+async function syncBoxes(): Promise<void> {
+  if (!boxes.has(sharedMailbox()) && activeSource) boxes.set(sharedMailbox(), { ref: { key: sharedMailbox(), address: sharedMailbox() }, source: activeSource, caughtUp: false });
+  const accounts = await MailboxAccountModel.find().lean();
+  const live = new Set(accounts.map((a) => a.email));
+  for (const key of [...boxes.keys()]) if (key !== sharedMailbox() && !live.has(key)) boxes.delete(key);
+  for (const a of accounts) {
+    const have = boxes.get(a.email);
+    if (have && have.token === a.refreshToken) continue;
+    boxes.set(a.email, {
+      ref: { key: a.email, address: a.gmailAddress },
+      source: gmailInboxSource(clientForToken(a.refreshToken), `${a.email}:`),
+      token: a.refreshToken,
+      caughtUp: false,
+    });
+  }
+}
+
+/** One poll of one mailbox (catch-up first time), recording how it went on the person's account. */
+async function pollBox(key: string): Promise<void> {
+  const box = boxes.get(key);
+  if (!box) return;
+  await inMailbox(box.ref, async () => {
+    try {
+      if (!box.caughtUp) {
+        box.caughtUp = true;
+        await catchUp(box.source);
+      }
+      const r = await pollInbox(box.source);
+      if (key !== sharedMailbox()) await MailboxAccountModel.updateOne({ email: key }, { $set: { lastOkAt: new Date() }, $unset: { lastError: '' } });
+      if (r.processed || r.failed) console.log(`[inbox] ${key}: ${r.processed} mail(s) handled${r.failed ? `, ${r.failed} failed (will retry)` : ''}`);
+    } catch (error) {
+      if (key === sharedMailbox()) throw error;
+      const message = (error instanceof Error ? error.message : String(error)).split('\n')[0];
+      console.error(`[inbox] ${key}: poll failed: ${message}`);
+      await MailboxAccountModel.updateOne({ email: key }, { $set: { lastError: /invalid_grant|revoked|expired/i.test(message ?? '') ? 'Google access was withdrawn or expired — connect Gmail again.' : message } });
+    }
+  });
+}
+
+/** Right after someone connects their Gmail: read their mailbox now instead of waiting for the next tick. */
+export async function pollMailboxNow(key: string): Promise<void> {
+  await syncBoxes();
+  await exclusive(() => pollBox(key.toLowerCase()));
+}
+
 export function startInboxPoller(): void {
   if (env.EMAIL_PROVIDER !== 'gmail' || env.INBOX_POLL_SECONDS === 0) return;
-  let source: InboxSource;
   try {
-    source = gmailInboxSource();
+    activeSource = gmailInboxSource();
   } catch (error) {
-    console.log(`[inbox] not reading mail: ${error instanceof Error ? error.message : error}`);
-    return;
+    // No shared mailbox configured: people's own mailboxes can still be read.
+    console.log(`[inbox] shared mailbox not read: ${error instanceof Error ? error.message : error}`);
   }
-  activeSource = source;
   inboxHealth.running = true;
   // An import that was running when the server stopped will never finish: say so, and free the slot.
   void historyImportStatus().then((s) => {
     if (s?.status === 'running') void setState(IMPORT_KEY, { ...s, status: 'failed', error: 'Stopped when the server restarted — start it again; mail already imported is kept.', finishedAt: new Date().toISOString() });
   });
-  let caughtUp = false;
   const tick = async () => {
     if (polling) return;
     polling = true;
     try {
-      if (!caughtUp) {
-        caughtUp = true;
-        await catchUp(source);
-      }
-      const r = await pollInbox(source);
-      inboxHealth.lastOkAt = new Date();
-      delete inboxHealth.lastError;
-      if (r.processed || r.failed) console.log(`[inbox] ${r.processed} mail(s) handled${r.failed ? `, ${r.failed} failed (will retry)` : ''}`);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      inboxHealth.lastError = message.split('\n')[0];
-      if (/insufficient|scope|403/i.test(message)) {
-        inboxHealth.stoppedReason = 'The Gmail permission does not allow reading — run the Gmail sign-in again.';
-        console.log('[inbox] the Gmail token can only send — run `npm --prefix backend run gmail:auth` again to allow reading, then restart. Inbox reading is off until then.');
-        stopInboxPoller();
-      } else {
-        console.error('[inbox] poll failed:', message);
+      await syncBoxes();
+      for (const key of [...boxes.keys()]) {
+        try {
+          await pollBox(key);
+          if (key === sharedMailbox()) {
+            inboxHealth.lastOkAt = new Date();
+            delete inboxHealth.lastError;
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          inboxHealth.lastError = message.split('\n')[0];
+          if (/insufficient|scope|403/i.test(message)) {
+            inboxHealth.stoppedReason = 'The Gmail permission does not allow reading — run the Gmail sign-in again.';
+            console.log('[inbox] the shared Gmail token can only send — run `npm --prefix backend run gmail:auth` again to allow reading. Reading it is off until then.');
+            boxes.delete(key);
+            activeSource = null;
+          } else {
+            console.error('[inbox] poll failed:', message);
+          }
+        }
       }
     } finally {
       polling = false;
@@ -729,7 +841,7 @@ export function startInboxPoller(): void {
   };
   void tick();
   timer = setInterval(() => void tick(), env.INBOX_POLL_SECONDS * 1000);
-  console.log(`[inbox] reading ${env.EMAIL_FROM_ADDRESS} every ${env.INBOX_POLL_SECONDS}s`);
+  console.log(`[inbox] reading ${env.EMAIL_FROM_ADDRESS} and each connected mailbox every ${env.INBOX_POLL_SECONDS}s`);
 }
 
 export function stopInboxPoller(): void {

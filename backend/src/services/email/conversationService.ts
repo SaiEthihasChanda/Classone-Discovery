@@ -22,6 +22,9 @@ import type { EmailThread, Lead } from '../../types/domain.js';
 import { normalizeInstitutionKey, normalizeNameKey } from '../../utils/normalize.js';
 import { triageInbound } from './inboundTriage.js';
 import { markReadInMailbox } from './inboxPoller.js';
+import { isTeamEmail } from './teamMembers.js';
+import { mailboxFilter, mailboxKey, sharedMailbox } from './mailboxContext.js';
+import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 import { draftOutreachEmail } from './outreachDraftService.js';
 import { recipientOf, sendOnNewThread, sendOnThread } from './outreachService.js';
 
@@ -55,6 +58,8 @@ export interface Person {
   lastSnippet?: string;
   lastSubject?: string;
   lastDirection?: 'inbound' | 'outbound';
+  /** A teammate (someone who signs in here): internal conversation. */
+  team?: boolean;
 }
 
 /** Intents whose last message doesn't need an answer from us. */
@@ -65,6 +70,8 @@ const emailKey = { $toLower: { $ifNull: ['$contactEmail', '$leadEmailSnapshot'] 
 /** People with mail, newest activity first — the Conversations panels. */
 export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<Person[]> {
   const rows = (await EmailThreadModel.aggregate([
+    // Only the signed-in person's own mailbox.
+    { $match: mailboxFilter() },
     { $addFields: { email: emailKey, last: { $arrayElemAt: ['$messages', -1] } } },
     {
       $addFields: {
@@ -95,6 +102,7 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
         lastDirection: { $first: '$last.direction' },
         leadId: { $max: '$leadId' },
         contactName: { $max: '$contactName' },
+        team: { $max: { $cond: ['$team', 1, 0] } },
       },
     },
     { $sort: { lastAt: -1 } },
@@ -137,6 +145,7 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
         lastSnippet: r.lastSnippet ? String(r.lastSnippet).replace(/\s+/g, ' ').slice(0, 140) : undefined,
         lastSubject: r.lastSubject,
         lastDirection: r.lastDirection,
+        team: Boolean((r as { team?: number }).team),
       };
     });
 
@@ -165,7 +174,7 @@ export async function conversationSummary(): Promise<{ unreadPeople: number; dra
 /** One person: their details, lead summary and every conversation with its messages. */
 export async function personDetail(email: string) {
   const key = email.trim().toLowerCase();
-  const threadDocs = await EmailThreadModel.find({ $or: [{ contactEmail: key }, { leadEmailSnapshot: key }] }).lean();
+  const threadDocs = await EmailThreadModel.find({ $and: [{ $or: [{ contactEmail: key }, { leadEmailSnapshot: key }] }, mailboxFilter()] }).lean();
   const threads = (await Promise.all(threadDocs.map((t) => repositories.threads.findById(String(t._id))))).filter((t): t is EmailThread => Boolean(t));
   const lastAt = (t: EmailThread) => new Date(t.messages.at(-1)?.sentAt ?? t.draftCreatedAt ?? t.updatedAt).getTime();
   threads.sort((a, b) => lastAt(b) - lastAt(a));
@@ -204,9 +213,18 @@ async function findLeadByEmail(email: string): Promise<Lead | null> {
 }
 
 /** Opening a conversation: its incoming messages count as read, here and in Gmail. */
+/** A conversation is only reachable from the mailbox it is in. */
+export function assertOwnThread(thread: EmailThread | null): asserts thread is EmailThread {
+  if (!thread || (thread.mailbox ?? sharedMailbox()) !== mailboxKey()) throw ApiError.notFound('Conversation');
+}
+
+export async function assertOwnThreadId(threadId: string): Promise<void> {
+  assertOwnThread(await repositories.threads.findById(threadId));
+}
+
 export async function markThreadRead(threadId: string): Promise<void> {
   const thread = await repositories.threads.findById(threadId);
-  if (!thread) throw ApiError.notFound('Conversation');
+  assertOwnThread(thread);
   const unread = thread.messages.filter((m) => m.direction === 'inbound' && !m.readAt).map((m) => m.messageId);
   if (!unread.length) return;
   await EmailThreadModel.updateOne({ _id: threadId }, { $set: { 'messages.$[m].readAt': new Date() } }, { arrayFilters: [{ 'm.direction': 'inbound', 'm.readAt': { $exists: false } }] });
@@ -216,14 +234,14 @@ export async function markThreadRead(threadId: string): Promise<void> {
 /** A reply typed in Conversations — sent now, threaded under the conversation. Clears any waiting AI draft. */
 export async function replyOnThread(threadId: string, body: string, sentBy?: string): Promise<EmailThread> {
   const thread = await repositories.threads.findById(threadId);
-  if (!thread) throw ApiError.notFound('Conversation');
+  assertOwnThread(thread);
   if (!body.trim()) throw new ApiError(400, 'Write something first.');
   const { email } = await recipientOf(thread);
   if (!email) throw new ApiError(400, "This conversation has no email address — can't send.");
   const lastSubject = [...thread.messages].reverse().find((m) => m.subject)?.subject ?? thread.subjectLine;
   const subject = /^re:/i.test(lastSubject) ? lastSubject : `Re: ${lastSubject}`;
   await markThreadRead(thread.id);
-  return sendOnThread(thread, { to: email, subject, body: body.trim(), type: 'manual', draftedBy: 'human', sentBy });
+  return sendOnThread(thread, { to: email, subject, body: body.trim(), type: 'manual', draftedBy: 'human', sentBy, ...(thread.team ? { noFollowUp: true } : {}) });
 }
 
 /** A new conversation with anyone — a lead or someone new (who becomes a contact). */
@@ -231,9 +249,15 @@ export async function composeMessage(input: { to: string; subject: string; body:
   const to = input.to.trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) throw new ApiError(400, 'That is not an email address.');
   if (!input.subject.trim() || !input.body.trim()) throw new ApiError(400, 'A subject and a message are needed.');
-  const lead = await findLeadByEmail(to);
+  const team = await isTeamEmail(to);
+  const lead = team ? null : await findLeadByEmail(to);
   const contact = (await ContactModel.findOne({ email: to }).lean()) as { name?: string } | null;
+  const mailbox = mailboxKey();
+  // Mail goes out from the person's own Gmail: they must have connected it.
+  if (mailbox !== sharedMailbox() && !(await MailboxAccountModel.exists({ email: mailbox }))) throw new ApiError(409, 'Connect your Gmail first, then write the message.');
   const thread = await repositories.threads.create({
+    mailbox,
+    ...(team ? { team: true } : {}),
     leadId: lead?.id,
     contactEmail: to,
     contactName: lead?.person.name ?? contact?.name,
@@ -244,8 +268,8 @@ export async function composeMessage(input: { to: string; subject: string; body:
     messages: [],
     followUp: { attemptsSent: 0, maxAttempts: 2, replyDetected: false },
   });
-  await touchContact(to, { leadId: lead?.id });
-  return sendOnNewThread(thread, { to, subject: input.subject.trim(), body: input.body.trim(), type: 'manual', draftedBy: 'human', sentBy: input.sentBy });
+  if (!team) await touchContact(to, { leadId: lead?.id });
+  return sendOnNewThread(thread, { to, subject: input.subject.trim(), body: input.body.trim(), type: 'manual', draftedBy: 'human', sentBy: input.sentBy, ...(team ? { noFollowUp: true } : {}) });
 }
 
 /**
@@ -254,7 +278,7 @@ export async function composeMessage(input: { to: string; subject: string; body:
  */
 export async function aiDraftForThread(threadId: string): Promise<{ body: string; model: string }> {
   const thread = await repositories.threads.findById(threadId);
-  if (!thread) throw ApiError.notFound('Conversation');
+  assertOwnThread(thread);
   const { email, lead } = await recipientOf(thread);
   const last = thread.messages.at(-1);
 
@@ -322,7 +346,7 @@ export async function setAutoReply(email: string, value: boolean): Promise<void>
 /** "No reply needed": their message no longer waits for us (and is dropped from the overdue digest). */
 export async function markHandled(threadId: string): Promise<void> {
   const thread = await repositories.threads.findById(threadId);
-  if (!thread) throw ApiError.notFound('Conversation');
+  assertOwnThread(thread);
   await EmailThreadModel.updateOne({ _id: threadId }, { $unset: { awaitingReplySince: '', autoReplyDueAt: '' } });
   await markThreadRead(threadId);
 }
@@ -356,8 +380,8 @@ export interface QueueItem {
  */
 export async function needsYouQueue(): Promise<QueueItem[]> {
   const docs = await EmailThreadModel.find({
+    $and: [mailboxFilter(), { $or: [{ awaitingReplySince: { $exists: true, $ne: null } }, { status: 'draft', draftBody: { $exists: true, $ne: null } }] }],
     status: { $ne: 'closed' },
-    $or: [{ awaitingReplySince: { $exists: true, $ne: null } }, { status: 'draft', draftBody: { $exists: true, $ne: null } }],
   }).lean();
   const threads = (await Promise.all(docs.map((d) => repositories.threads.findById(String(d._id))))).filter((t): t is EmailThread => Boolean(t));
   const people = new Map((await listPeople('all')).map((p) => [p.email, p]));

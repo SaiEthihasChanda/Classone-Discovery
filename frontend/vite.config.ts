@@ -5,8 +5,10 @@ import { defineConfig } from 'vite';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [react()],
+  // `vite build --mode conferences` builds the separate Conferences app (own page, own output folder).
+  build: mode === 'conferences' ? { outDir: 'dist-conferences', rollupOptions: { input: 'conferences.html' } } : undefined,
   // All three services share the single .env at the repo root, so point Vite
   // one level up instead of keeping a second copy here.
   envDir: path.resolve(here, '..'),
@@ -17,4 +19,4 @@ export default defineConfig({
     // backend, so links built from APP_URL — campaign tracking, booking — also work in development.
     proxy: { '/api': process.env.VITE_PROXY_TARGET ?? 'http://localhost:4000' },
   },
-});
+}));

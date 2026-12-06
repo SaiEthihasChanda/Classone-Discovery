@@ -78,6 +78,8 @@ const leadSchema = new Schema(
           'faculty_roster',
           'inbound_email',
           'website_enquiry',
+          'visit_interest',
+          'conference',
         ],
         required: true,
       },
@@ -179,11 +181,19 @@ const leadSchema = new Schema(
 
     /** Promoted by the Prospects conveyor but still filling contact info — hidden from Leads until done. */
     inPipeline: { type: Boolean, index: true },
+    /** Where to visit them, from a visit request (services/visits) — kept separate from the institute record. */
+    location: { address: String, city: String, state: String, pincode: String, lat: Number, lng: Number },
     doNotContact: Boolean,
     /** When a re-engagement check-in was last drafted for them (services/email/reengage.ts). */
     lastCheckInAt: Date,
     /** When a new grant of theirs was last spotted (services/funding/fundingAlerts.ts) — the CRM badge and filter. */
     fundingAlertAt: { type: Date, index: true },
+
+    /** Where we met them: one entry per conference (routes/conferences.routes.ts). */
+    conferenceNotes: {
+      type: [new Schema({ conferenceId: String, conferenceName: String, note: String, interestedIn: [String], designation: String, capturedBy: String, capturedAt: Date }, { _id: false })],
+      default: [],
+    },
 
     tags: { type: [String], default: [] },
   },

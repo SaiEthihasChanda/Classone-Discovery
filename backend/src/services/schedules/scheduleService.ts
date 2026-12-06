@@ -1,15 +1,14 @@
 /**
- * Schedules: the team calendar, field visits and demo booking.
+ * Schedules: the team calendar and field visits.
  *
- * - Events are created in the app (or by a customer on the public booking page) and can be assigned
+ * - Events are created in the app and can be assigned
  *   to a sales executive, who is emailed the details with a calendar file (.ics) and a map link.
  * - On the day, the executive taps On my way → Check in → Check out on their phone; each step records
  *   the time and one GPS reading (nothing is tracked in between). The office "Field" board shows who
  *   is where from those steps; a visit whose time has passed without a check-in shows as missed.
  * - Each morning (07:30 IST) every executive with visits that day gets the list.
- * - Booking: customers pick a free slot (from the booking settings, minus anything already on the
- *   assignee's calendar); the booking becomes a demo event linked to their lead, a confirmation goes
- *   out from the sales mailbox (it shows in Conversations), and the assignee is told.
+ * - Customers do not pick times: they register interest, and admins group interest by city/state into
+ *   trips (services/visits/visitService.ts). A trip appears here as one event for its executive.
  */
 import { env } from '../../config/env.js';
 import { ApiError } from '../../middleware/errorHandler.js';
@@ -186,22 +185,30 @@ export async function fieldBoard(day: Date, now = new Date()) {
   const events = await listEvents({ from: start, to: end });
   const users = await assignableUsers();
   const emails = new Set([...users.map((u) => u.email), ...events.map((e) => e.assignee).filter(Boolean)]);
+  const { tripsFor } = await import('../visits/visitService.js');
+  const trips = await tripsFor(undefined, start, end);
   return [...emails].map((email) => {
+    const trip = trips.find((t) => t.assignee === email && t.status !== 'done');
+    const tripProgress = trip ? { id: trip.id, title: trip.title, met: trip.people.filter((p) => p.status === 'met').length, confirmed: trip.people.filter((p) => ['confirmed', 'met'].includes(p.status)).length, total: trip.people.length, atNow: trip.people.find((p) => p.checkIn && !p.checkOut)?.name ?? null } : null;
     const mine = events.filter((e) => e.assignee === email && e.status !== 'cancelled' && e.type !== 'blocked');
     const at = mine.find((e) => e.status === 'checked_in');
     const going = mine.find((e) => e.status === 'on_the_way');
-    const next = mine.find((e) => (e.status === 'scheduled' || e.status === 'on_the_way') && new Date(e.end) > now);
-    const steps = mine.flatMap((e) => (['checkOut', 'checkIn', 'onTheWay'] as const).filter((k) => e[k]?.at).map((k) => ({ ...e[k], eventTitle: e.title, kind: k })));
+    // A trip already under way is not "next"; its progress shows on the trip line instead.
+    const next = mine.find((e) => (e.status === 'scheduled' || e.status === 'on_the_way') && new Date(e.end) > now && !(e.tripId && new Date(e.start) <= now));
+    const tripSteps = (trip?.people ?? []).flatMap((p) => (['checkOut', 'checkIn'] as const).filter((k) => p[k]?.at).map((k) => ({ ...p[k]!, eventTitle: `${trip!.title} — ${p.name}`, kind: k })));
+    const steps = [...mine.flatMap((e) => (['checkOut', 'checkIn', 'onTheWay'] as const).filter((k) => e[k]?.at).map((k) => ({ ...e[k], eventTitle: e.title, kind: k }))), ...tripSteps];
     const last = steps.sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime())[0];
     const user = users.find((u) => u.email === email);
     return {
       email,
       name: user?.name ?? mine[0]?.assigneeName ?? email,
-      state: at ? 'at_visit' : going ? 'on_the_way' : next ? 'scheduled' : mine.length ? 'done_for_day' : 'free',
+      state: at || tripProgress?.atNow ? 'at_visit' : going ? 'on_the_way' : next ? 'scheduled' : mine.length ? 'done_for_day' : 'free',
       current: at ?? going ?? null,
       next: next && next !== going ? next : null,
       lastLocation: last && last.lat != null ? { lat: last.lat, lng: last.lng, at: last.at, eventTitle: last.eventTitle, kind: last.kind } : null,
-      visits: mine,
+      // A trip under way reads as "there now", not "scheduled".
+      visits: mine.map((e) => (e.tripId && trip?.status === 'in_progress' && e.tripId === trip.id ? { ...e, displayStatus: 'checked_in' } : e)),
+      trip: tripProgress,
     };
   });
 }
@@ -305,152 +312,6 @@ export async function morningDigest(now = new Date()): Promise<number> {
       .catch((err) => console.error(`[schedules] morning list to ${to} failed:`, err instanceof Error ? err.message : err));
   }
   return by.size;
-}
-
-// --- Demo booking --------------------------------------------------------------------------------------
-
-export interface BookingSettings {
-  enabled: boolean;
-  title: string;
-  /** Weekdays offered, 0 = Sunday … 6 = Saturday. */
-  days: number[];
-  /** IST, "HH:MM". */
-  startTime: string;
-  endTime: string;
-  durationMinutes: number;
-  bufferMinutes: number;
-  /** How far ahead slots are offered, and how much notice is needed. */
-  horizonDays: number;
-  noticeHours: number;
-  mode: 'online' | 'in_person';
-  /** Whose calendar decides what is free, and who runs the demo. */
-  assignee?: string;
-  intro: string;
-}
-
-const DEFAULT_BOOKING: BookingSettings = {
-  enabled: false,
-  title: 'Product demo with Class One Systems',
-  days: [1, 2, 3, 4, 5],
-  startTime: '10:00',
-  endTime: '17:00',
-  durationMinutes: 30,
-  bufferMinutes: 15,
-  horizonDays: 21,
-  noticeHours: 18,
-  mode: 'online',
-  intro: 'Pick a time for a short online demo of our electrochemical instruments. We will send the meeting link by email.',
-};
-
-export async function getBookingSettings(): Promise<BookingSettings> {
-  return { ...DEFAULT_BOOKING, ...((await getState<Partial<BookingSettings>>('bookingSettings')) ?? {}) };
-}
-
-export async function setBookingSettings(patch: Partial<BookingSettings>): Promise<BookingSettings> {
-  const next = { ...(await getBookingSettings()), ...patch };
-  if (!/^\d{2}:\d{2}$/.test(next.startTime) || !/^\d{2}:\d{2}$/.test(next.endTime) || next.endTime <= next.startTime) throw new ApiError(400, 'Booking hours must be a start and a later end, like 10:00 and 17:00.');
-  await setState('bookingSettings', next);
-  return next;
-}
-
-const minutesOf = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
-
-/** Free demo slots: the offered hours, minus the notice period and anything on the assignee's calendar. */
-export async function freeSlots(now = new Date(), s?: BookingSettings): Promise<Array<{ start: string; end: string }>> {
-  const settings = s ?? (await getBookingSettings());
-  if (!settings.enabled) return [];
-  const earliest = now.getTime() + settings.noticeHours * 3_600_000;
-  const horizonEnd = new Date(istDayStart(now).getTime() + (settings.horizonDays + 1) * DAY);
-  const busyFilter: Record<string, unknown> = { status: { $ne: 'cancelled' }, start: { $lt: horizonEnd }, end: { $gt: now } };
-  busyFilter.$or = settings.assignee ? [{ assignee: settings.assignee }, { type: 'demo', source: 'booking' }] : [{ type: { $in: ['demo', 'blocked'] } }];
-  const busy = (await ScheduleEventModel.find(busyFilter, { start: 1, end: 1 }).lean()) as Array<{ start: Date; end: Date }>;
-  const buffer = settings.bufferMinutes * MIN;
-  const out: Array<{ start: string; end: string }> = [];
-  for (let d = 0; d <= settings.horizonDays; d++) {
-    const dayStart = new Date(istDayStart(now).getTime() + d * DAY);
-    const weekday = new Date(dayStart.getTime() + IST).getUTCDay();
-    if (!settings.days.includes(weekday)) continue;
-    for (let m = minutesOf(settings.startTime); m + settings.durationMinutes <= minutesOf(settings.endTime); m += settings.durationMinutes) {
-      const st = dayStart.getTime() + m * MIN;
-      const en = st + settings.durationMinutes * MIN;
-      if (st < earliest) continue;
-      if (busy.some((b) => new Date(b.start).getTime() < en + buffer && new Date(b.end).getTime() > st - buffer)) continue;
-      out.push({ start: new Date(st).toISOString(), end: new Date(en).toISOString() });
-    }
-  }
-  return out;
-}
-
-export interface BookingRequest {
-  start: string;
-  name: string;
-  email: string;
-  institution?: string;
-  phone?: string;
-  message?: string;
-}
-
-/** A customer books a slot: a demo event linked to their lead, a confirmation from the sales mailbox, and the assignee told. */
-export async function book(req: BookingRequest, now = new Date()): Promise<EventDoc> {
-  const settings = await getBookingSettings();
-  if (!settings.enabled) throw new ApiError(400, 'Booking is not open right now — please email us instead.');
-  const slot = (await freeSlots(now, settings)).find((s) => s.start === new Date(req.start).toISOString());
-  if (!slot) throw new ApiError(409, 'That time was just taken — please pick another.');
-  const email = req.email.trim().toLowerCase();
-  const leadDoc = (await LeadModel.findOne({ 'person.email': { $regex: `^${escapeRegex(email)}$`, $options: 'i' } }, { _id: 1 }).lean()) as { _id: unknown } | null;
-  const leadId = leadDoc ? String(leadDoc._id) : undefined;
-  const assignee = settings.assignee?.toLowerCase();
-  const doc = await ScheduleEventModel.create({
-    title: `${settings.mode === 'online' ? 'Online demo' : 'Demo'} — ${req.name.trim()}`,
-    type: 'demo',
-    start: new Date(slot.start),
-    end: new Date(slot.end),
-    leadId,
-    contactEmail: email,
-    contactName: req.name.trim(),
-    institution: req.institution?.trim() || undefined,
-    mode: settings.mode,
-    assignee,
-    assigneeName: await nameOf(assignee),
-    notes: req.message?.trim() || undefined,
-    source: 'booking',
-    booking: { name: req.name.trim(), email, phone: req.phone?.trim(), institution: req.institution?.trim(), message: req.message?.trim() },
-  });
-  const e = toDoc(doc.toObject());
-  if (!leadId) await touchContact(email, { name: req.name.trim(), institution: req.institution?.trim(), phone: req.phone?.trim(), lastMessageAt: now });
-  await logActivity({ type: 'booking_created', message: `${req.name.trim()}${req.institution ? `, ${req.institution}` : ''} booked a demo for ${fmtWhen(e.start)}`, relatedLeadId: leadId });
-
-  // Confirmation to them, from the sales mailbox, on a conversation of its own (so the team sees it).
-  const when = `${fmtWhen(e.start)} – ${fmtTime(e.end)} IST`;
-  const body = `Dear ${req.name.trim()},\n\nThank you for booking a demo with Class One Systems. It is confirmed for ${when}.\n\n${settings.mode === 'online' ? 'We will email you the meeting link before the demo.' : 'We will confirm the meeting place with you.'} If you need to change the time, just reply to this email.\n\nTeam Class One Systems`;
-  const thread = await repositories.threads.create({
-    leadId,
-    contactEmail: email,
-    contactName: req.name.trim(),
-    leadEmailSnapshot: email,
-    subjectLine: `Your demo with Class One Systems — ${fmtWhen(e.start)}`,
-    status: 'open',
-    provider: 'gmail',
-    messages: [],
-    followUp: { attemptsSent: 0, maxAttempts: 0, replyDetected: false },
-  });
-  await sendOnNewThread(thread, {
-    to: email,
-    subject: thread.subjectLine,
-    body,
-    type: 'manual',
-    draftedBy: 'human',
-    sentBy: 'booking',
-    noFollowUp: true,
-    attachments: [{ filename: 'demo.ics', content: Buffer.from(eventIcs(e)), contentType: 'text/calendar; charset=utf-8' }],
-  }).catch((err) => console.error('[booking] confirmation email failed:', err instanceof Error ? err.message : err));
-
-  if (assignee) await notifyAssignee(e).catch(() => {});
-  else {
-    const { sendToTeam } = await import('../email/replyWatch.js');
-    await sendToTeam(`Demo booked: ${req.name.trim()} · ${fmtWhen(e.start)}`, shell(`Demo booked: ${req.name.trim()}`, 'Booked on the public booking page. Nobody is set to run booked demos — assign it in Schedules.', `${eventDetailsHtml(e)}<p>${button(`${env.appUrl}/schedules`, 'Open Schedules')}</p>`), `${req.name.trim()} booked a demo for ${when}.`).catch(() => {});
-  }
-  return e;
 }
 
 // --- Ticker ---------------------------------------------------------------------------------------------

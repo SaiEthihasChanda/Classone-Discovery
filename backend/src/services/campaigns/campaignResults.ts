@@ -3,9 +3,8 @@
  * booking page, who actually booked, and who replied — and a nudge for the people who looked at the
  * booking page but did not book.
  *
- * - A "booking click" is a click on a link to the app's own /book page.
- * - "Booked" means a demo booked on that page by the same person (same email, or the same lead) after
- *   the campaign reached them.
+ * - A "booking click" is a click on a link to the app's own /book page (register interest in a visit).
+ * - "Booked" means they registered interest in a visit (any way) after the campaign reached them.
  * - The nudge drafts a short, friendly follow-up on each such person's campaign conversation; it waits
  *   for approval in Conversations → Needs you like any other draft. Nobody is nudged twice.
  */
@@ -13,7 +12,7 @@ import { ApiError } from '../../middleware/errorHandler.js';
 import { CampaignModel, CampaignRecipientModel } from '../../models/campaign.model.js';
 import { EmailThreadModel } from '../../models/emailThread.model.js';
 import { LeadModel } from '../../models/lead.model.js';
-import { ScheduleEventModel } from '../../models/scheduleEvent.model.js';
+import { VisitRequestModel } from '../../models/visit.model.js';
 
 /** Is this a link to the demo booking page? */
 export const isBookingLink = (url: string) => {
@@ -49,7 +48,8 @@ export async function campaignResults(campaignId: string): Promise<{ rows: Resul
   const sent = recips.filter((r) => r.status === 'sent');
   const emails = sent.map((r) => String(r.email).toLowerCase());
   const leadIds = sent.map((r) => r.leadId).filter(Boolean);
-  const bookings = (await ScheduleEventModel.find({ source: 'booking', $or: [{ contactEmail: { $in: emails } }, { leadId: { $in: leadIds } }] }, { contactEmail: 1, leadId: 1, start: 1, createdAt: 1 }).lean()) as Array<{ _id: unknown; contactEmail?: string; leadId?: string; start: Date; createdAt: Date }>;
+  // Registering interest on the /book page (a visit request) after the email — "booked" below.
+  const bookings = ((await VisitRequestModel.find({ $or: [{ email: { $in: emails } }, { leadId: { $in: leadIds } }] }, { email: 1, leadId: 1, createdAt: 1 }).lean()) as Array<{ _id: unknown; email?: string; leadId?: string; createdAt: Date }>).map((b) => ({ ...b, contactEmail: b.email, start: b.createdAt }));
   const threads = new Map(
     ((await EmailThreadModel.find({ _id: { $in: sent.map((r) => r.threadId).filter(Boolean) } }, { messages: 1 }).lean()) as Array<{ _id: unknown; messages: Array<{ direction: string; sentAt: Date }> }>).map((t) => [String(t._id), t]),
   );
@@ -116,7 +116,7 @@ export async function nudgeNonBookers(campaignId: string): Promise<number> {
           status: 'draft',
           draftType: 'follow_up_1',
           draftSubject: subject,
-          draftBody: `${greeting}\n\nIn case none of the demo times suited you, just reply with a day and time that works and we will arrange it around you — or we can simply send a short recorded walkthrough instead.\n\nTeam Class One Systems`,
+          draftBody: `${greeting}\n\nIf you would like one of our team to visit and show the instruments, just reply with your city — we plan visits by area and will let you know when we are next nearby. Or we can send a short recorded walkthrough instead.\n\nTeam Class One Systems`,
           draftModel: 'template',
           draftCreatedAt: new Date(),
         },
@@ -132,7 +132,7 @@ export async function nudgeNonBookers(campaignId: string): Promise<number> {
 export async function engagementSince(from: Date, to: Date = new Date()) {
   const recips = (await CampaignRecipientModel.find({ status: 'sent', sentAt: { $gte: from, $lt: to } }, { email: 1, leadId: 1, sentAt: 1, openedAt: 1, clicks: 1, clickLog: 1 }).lean()) as Array<Record<string, any>>;
   const bookingClickers = recips.filter((r) => ((r.clickLog ?? []) as Array<{ url: string }>).some((l) => isBookingLink(l.url)));
-  const bookings = (await ScheduleEventModel.find({ source: 'booking', createdAt: { $gte: from, $lt: to } }, { contactEmail: 1, leadId: 1, createdAt: 1 }).lean()) as Array<{ contactEmail?: string; leadId?: string; createdAt: Date }>;
+  const bookings = ((await VisitRequestModel.find({ createdAt: { $gte: from, $lt: to } }, { email: 1, leadId: 1, createdAt: 1 }).lean()) as Array<{ email?: string; leadId?: string; createdAt: Date }>).map((b) => ({ ...b, contactEmail: b.email }));
   const bookedAfterClick = bookingClickers.filter((r) => bookings.some((b) => (b.contactEmail === String(r.email).toLowerCase() || (r.leadId && b.leadId === r.leadId)) && new Date(b.createdAt) >= new Date(r.sentAt))).length;
   return {
     emailed: recips.length,

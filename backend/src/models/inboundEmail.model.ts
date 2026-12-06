@@ -10,6 +10,7 @@ import { Schema, model } from 'mongoose';
 const inboundEmailSchema = new Schema(
   {
     gmailId: { type: String, required: true, unique: true },
+    mailbox: { type: String, index: true, lowercase: true },
     /** inbound: mail to us. outbound: mail sent from the mailbox outside the app (Gmail itself). */
     direction: { type: String, enum: ['inbound', 'outbound'], default: 'inbound' },
     gmailThreadId: { type: String, index: true },

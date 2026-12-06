@@ -20,6 +20,7 @@ import {
   setDoNotContact,
   type PeopleFilter,
 } from '../services/email/conversationService.js';
+import { assertOwnThreadId } from '../services/email/conversationService.js';
 import { approveAndSendOutreach, rejectDraft } from '../services/email/outreachService.js';
 import { getFollowUpMode, setFollowUpMode } from '../services/email/followUpScheduler.js';
 import { ContactModel } from '../models/contact.model.js';
@@ -182,6 +183,7 @@ conversationsRouter.post(
 conversationsRouter.post(
   '/threads/:id/send-draft',
   asyncHandler(async (req, res) => {
+    await assertOwnThreadId(threadId(req.params.id));
     res.json(await approveAndSendOutreach(threadId(req.params.id), { sentBy: req.user?.email }));
   }),
 );
@@ -189,6 +191,7 @@ conversationsRouter.post(
 conversationsRouter.post(
   '/threads/:id/discard-draft',
   asyncHandler(async (req, res) => {
+    await assertOwnThreadId(threadId(req.params.id));
     res.json(await rejectDraft(threadId(req.params.id)));
   }),
 );

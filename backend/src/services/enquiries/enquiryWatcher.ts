@@ -119,6 +119,13 @@ export async function enquiryTick(now = new Date()): Promise<EnquiryTickResult> 
     const mail: RawMail = { gmailId: key, from: r.email, fromName: r.name, subject: r.subject, bodyText: r.body, receivedAt: e.submittedAt, unread: true };
     try {
       await processMail(mail, { channel: 'website' });
+      // A form asking for a demo or a visit puts them on the area's waiting list.
+      if (/\b(demo|demonstration|visit|meet|meeting)\b/i.test(r.body)) {
+        const { registerInterest } = await import('../visits/visitService.js');
+        const f = e.fields as Record<string, string>;
+        const val = (rx: RegExp) => Object.entries(f).find(([k, v]) => rx.test(k) && typeof v === 'string' && v.trim())?.[1];
+        await registerInterest({ name: r.name ?? r.email, email: r.email, phone: val(/phone|mobile/i), institution: val(/institut|organi[sz]ation|university|college|company/i), city: val(/city|town/i), state: val(/state/i), address: val(/address/i), interest: r.subject.replace(/^Website enquiry:?\s*/, '') || undefined }, 'website_enquiry', 'web').catch((err) => console.error('[enquiries] could not add the visit request:', err instanceof Error ? err.message : err));
+      }
       out.handled += 1;
     } catch (error) {
       out.failed += 1;

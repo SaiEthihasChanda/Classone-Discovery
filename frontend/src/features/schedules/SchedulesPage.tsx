@@ -1,9 +1,10 @@
 /**
- * Schedules: the team calendar, field visits and demo booking.
- *   Calendar   — month view; click a day to add, an event to edit. Filter by person.
- *   Field      — who is where today, from each executive's On my way / Check in / Check out.
- *   My visits  — the signed-in person's own appointments, with the phone-friendly check-in buttons.
- *   Booking    — the public demo-booking page: hours, length, who runs it, and its link.
+ * Schedules: visits are planned by place.
+ *   Visit requests — everyone waiting for a visit, by state and city; admins plan trips from here.
+ *   Trips          — each trip's people: told, confirmed (online or by phone), met.
+ *   Calendar       — month view of trips and other events.
+ *   Field today    — who is where, from each executive's check-ins.
+ *   My visits      — the signed-in person's trips and appointments, with check-in buttons.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
@@ -12,41 +13,44 @@ import { useAuth } from '../../auth/AuthProvider';
 import { ErrorBanner, Loading } from '../../components/common';
 import { Tabs } from '../../components/ui';
 import type { ScheduleEvent } from '../../types';
-import { BookingTab } from './BookingTab';
 import { EventModal } from './EventModal';
 import { FieldBoard } from './FieldBoard';
 import { MyVisits } from './MyVisits';
+import { RequestsTab } from '../visits/RequestsTab';
+import { TripsTab } from '../visits/TripsTab';
 import { TYPE_META, dayKey, fmtTime, sameDay } from './scheduleUtils';
 
-type View = 'calendar' | 'field' | 'mine' | 'booking';
+type View = 'requests' | 'trips' | 'calendar' | 'field' | 'mine';
 
 export function SchedulesPage() {
   const [params, setParams] = useSearchParams();
-  const { can } = useAuth();
-  const view = (params.get('view') as View | null) ?? 'calendar';
-  const setView = (v: View) => setParams(v === 'calendar' ? {} : { view: v }, { replace: true });
+  const view = (params.get('view') as View | null) ?? 'requests';
+  const setView = (v: View) => setParams(v === 'requests' ? {} : { view: v }, { replace: true });
+  const openTrip = (id: string | null) => setParams(id ? { view: 'trips', trip: id } : { view: 'trips' }, { replace: true });
   return (
     <>
       <div className="page-header">
         <div>
           <h1>Schedules</h1>
-          <p>Visits, demos and meetings — who is going where, and who is there now.</p>
+          <p>Who wants a visit, where — and the trips that meet them.</p>
         </div>
       </div>
       <Tabs<View>
         items={[
+          { key: 'requests', label: 'Visit requests' },
+          { key: 'trips', label: 'Trips' },
           { key: 'calendar', label: 'Calendar' },
           { key: 'field', label: 'Field today' },
           { key: 'mine', label: 'My visits' },
-          ...(can('admin') ? [{ key: 'booking' as const, label: 'Demo booking' }] : []),
         ]}
         value={view}
         onChange={setView}
       />
+      {view === 'requests' && <RequestsTab onPlanned={openTrip} />}
+      {view === 'trips' && <TripsTab tripId={params.get('trip')} onOpen={openTrip} />}
       {view === 'calendar' && <CalendarView />}
       {view === 'field' && <FieldBoard />}
       {view === 'mine' && <MyVisits />}
-      {view === 'booking' && <BookingTab />}
     </>
   );
 }

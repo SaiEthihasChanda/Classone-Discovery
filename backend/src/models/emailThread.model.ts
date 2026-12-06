@@ -41,6 +41,10 @@ const messageSchema = new Schema(
 
 const emailThreadSchema = new Schema(
   {
+    /** Whose mailbox this conversation is in (services/email/mailboxContext.ts). Unset = the shared one. */
+    mailbox: { type: String, index: true, lowercase: true },
+    /** A conversation with a teammate (someone who signs in here): internal, never a lead or a follow-up. */
+    team: Boolean,
     leadId: { type: String, index: true },
     // Stored lowercase (and matched lowercase: Mongoose applies it to query filters too), so a
     // lead whose address has capitals still finds their conversations.

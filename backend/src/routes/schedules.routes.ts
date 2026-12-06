@@ -1,7 +1,6 @@
 /**
  * Schedules (services/schedules/scheduleService.ts): the team calendar, field visits with check-in,
- * the "who is where" board, and demo booking settings. The public booking page has its own routes
- * in public.routes.ts.
+ * and the "who is where" board. Trips planned from visit requests live in visits.routes.ts.
  */
 import { Router } from 'express';
 import { z } from 'zod';
@@ -13,11 +12,8 @@ import {
   deleteEvent,
   fieldBoard,
   fieldStep,
-  freeSlots,
-  getBookingSettings,
   getEvent,
   listEvents,
-  setBookingSettings,
   updateEvent,
 } from '../services/schedules/scheduleService.js';
 
@@ -113,36 +109,5 @@ schedulesRouter.get(
   '/people',
   asyncHandler(async (_req, res) => {
     res.json({ people: await assignableUsers() });
-  }),
-);
-
-schedulesRouter.get(
-  '/booking',
-  asyncHandler(async (_req, res) => {
-    const settings = await getBookingSettings();
-    res.json({ settings, slots: (await freeSlots(new Date(), settings)).length });
-  }),
-);
-
-schedulesRouter.put(
-  '/booking',
-  asyncHandler(async (req, res) => {
-    const body = z
-      .object({
-        enabled: z.boolean().optional(),
-        title: z.string().trim().min(1).max(200).optional(),
-        days: z.array(z.number().int().min(0).max(6)).min(1).optional(),
-        startTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
-        endTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
-        durationMinutes: z.number().int().min(15).max(240).optional(),
-        bufferMinutes: z.number().int().min(0).max(120).optional(),
-        horizonDays: z.number().int().min(1).max(90).optional(),
-        noticeHours: z.number().int().min(0).max(168).optional(),
-        mode: z.enum(['online', 'in_person']).optional(),
-        assignee: z.string().email().optional().or(z.literal('')),
-        intro: z.string().max(1000).optional(),
-      })
-      .parse(req.body ?? {});
-    res.json(await setBookingSettings({ ...body, assignee: body.assignee === '' ? undefined : body.assignee }));
   }),
 );

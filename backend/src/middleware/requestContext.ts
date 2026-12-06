@@ -115,7 +115,14 @@ const ROUTES: Array<[string, string, Describe]> = [
   ['DELETE', '/schedules/events/:id', () => 'Removed a calendar event'],
   ['POST', '/schedules/events/:id/check-in', () => 'Checked in at a visit'],
   ['POST', '/schedules/events/:id/check-out', () => 'Checked out of a visit'],
-  ['PUT', '/schedules/booking', () => 'Changed demo booking settings'],
+  ['POST', '/visits/requests', (_p, b) => `Added a visit request${b.name ? ` for ${b.name}` : ''}${b.via === 'phone' ? ' (by phone)' : ''}`],
+  ['POST', '/visits/requests/:id/action', (_p, b) => `${String(b.action ?? 'changed').replace(/_/g, ' ')} on a visit request${b.via === 'phone' ? ' (by phone)' : ''}`],
+  ['POST', '/visits/requests/:id/check-in', () => 'Checked in at a visit'],
+  ['POST', '/visits/requests/:id/check-out', () => 'Checked out of a visit'],
+  ['POST', '/visits/trips', () => 'Planned a trip'],
+  ['POST', '/visits/trips/:id/:op', (p) => ({ invite: 'Emailed a trip date to customers', remind: 'Reminded customers about a trip', add: 'Added people to a trip', finish: 'Finished a trip', cancel: 'Cancelled a trip' } as Record<string, string>)[p.op ?? ''] ?? 'Changed a trip'],
+  ['PUT', '/visits/settings', () => 'Changed visit-planning alerts'],
+  ['POST', '/visits/calls', () => 'Logged a phone call'],
 ];
 
 const compiled = ROUTES.map(([method, pattern, describe]) => {
