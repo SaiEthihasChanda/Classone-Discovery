@@ -2352,3 +2352,427 @@ a.card:hover, button.card:hover { transform: translateY(-2px); box-shadow: 0 10p
   .trip-person-side { justify-items: start; }
   .vcity { padding-left: 16px; }
 }
+
+/* ---------------------------------------------------------------------------------------------
+ * Phones: bottom tray instead of the sidebar, everything one column, no sideways scrolling
+ * ------------------------------------------------------------------------------------------- */
+.bottom-tray,
+.tray-sheet-backdrop {
+  display: none;
+}
+@media (max-width: 760px) {
+  .layout {
+    display: block;
+  }
+  .sidebar {
+    display: none;
+  }
+  .main {
+    padding: calc(16px + env(safe-area-inset-top)) 14px calc(84px + env(safe-area-inset-bottom));
+  }
+  .bottom-tray {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 60;
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
+    box-shadow: 0 -4px 16px rgba(22, 38, 92, 0.06);
+  }
+  .tray-tab {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    padding: 4px 0;
+    border: none;
+    background: none;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--text-muted);
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .tray-tab:hover {
+    text-decoration: none;
+  }
+  .tray-tab.active {
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .tray-icon {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 52px;
+    height: 30px;
+    border-radius: 999px;
+    transition: background var(--t-fast) var(--ease-out);
+  }
+  .tray-tab.active .tray-icon {
+    background: var(--accent-soft);
+  }
+  .tray-count {
+    position: absolute;
+    top: -2px;
+    right: 6px;
+    min-width: 17px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--accent);
+    color: var(--accent-contrast);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 17px;
+    text-align: center;
+  }
+  .tray-sheet-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 55;
+    background: rgba(15, 23, 42, 0.32);
+  }
+  .tray-sheet {
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: calc(76px + env(safe-area-inset-bottom));
+    background: var(--surface);
+    border-radius: 18px;
+    padding: 10px;
+    box-shadow: 0 12px 40px rgba(15, 23, 42, 0.22);
+  }
+  .tray-sheet-user {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px 12px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 6px;
+  }
+  .tray-sheet-link {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    width: 100%;
+    padding: 13px 12px;
+    border: none;
+    background: none;
+    border-radius: 12px;
+    font: inherit;
+    font-size: 15px;
+    color: var(--text);
+    cursor: pointer;
+    text-align: left;
+  }
+  .tray-sheet-link:hover {
+    text-decoration: none;
+    background: var(--surface-alt);
+  }
+  .tray-sheet-link.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+}
+
+.drawer-back {
+  display: none;
+}
+@media (max-width: 760px) {
+  /* Tabs wrap into rows of pills instead of scrolling sideways. */
+  .tabs {
+    flex-wrap: wrap;
+    gap: 6px;
+    border-bottom: none;
+    overflow: visible;
+    margin-bottom: 16px;
+  }
+  .tab {
+    padding: 7px 13px;
+    border: none;
+    margin: 0;
+    border-radius: 999px;
+    background: var(--surface-alt);
+    font-size: 13.5px;
+  }
+  .tab.active {
+    background: var(--accent-soft);
+  }
+  .tab.active:not(:has(.tab-ink)) {
+    border-bottom-color: transparent;
+  }
+  .tab-ink {
+    display: none;
+  }
+  .drawer .tabs {
+    padding: 0 14px;
+    margin: 12px 0 0;
+  }
+
+  /* Records open as a full page above the tray, closed by the back arrow. */
+  .scrim {
+    z-index: 65;
+  }
+  .drawer,
+  .drawer.expanded {
+    z-index: 70;
+    inset: 0;
+    width: 100vw;
+    transform: none;
+    border-radius: 0;
+    padding-top: env(safe-area-inset-top);
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .drawer-head {
+    padding: 10px 14px 0 6px;
+    align-items: center;
+  }
+  .drawer-head h2 {
+    font-size: 18px;
+  }
+  .drawer-back {
+    display: grid;
+    color: var(--text);
+  }
+  .drawer-head .tools {
+    display: none;
+  }
+  .drawer-actions {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .drawer-body {
+    padding: 16px 14px 24px;
+  }
+  .modal {
+    z-index: 70;
+    width: calc(100vw - 20px);
+    max-height: calc(100dvh - 40px);
+    overflow-y: auto;
+  }
+
+  /* Tables: each row becomes a card, each cell "label  value". */
+  .table-wrap {
+    overflow: visible;
+    border: none;
+    background: none;
+    box-shadow: none;
+  }
+  .table-wrap table,
+  .table-wrap tbody,
+  .table-wrap tr,
+  .table-wrap td {
+    display: block;
+    width: 100%;
+  }
+  .table-wrap thead {
+    display: none;
+  }
+  .table-wrap tr {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 10px 14px;
+    margin-bottom: 10px;
+  }
+  .table-wrap td {
+    padding: 5px 0;
+    border: none;
+    text-align: right;
+    overflow-wrap: break-word;
+  }
+  .table-wrap td::after {
+    content: '';
+    display: block;
+    clear: both;
+  }
+  .table-wrap td::before {
+    content: attr(data-label);
+    float: left;
+    margin-right: 12px;
+    max-width: 45%;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    font-weight: 400;
+    text-align: left;
+  }
+  /* Chip lists and button rows inside a cell line up on the right and wrap. */
+  .table-wrap td > div,
+  .table-wrap td > span {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .table-wrap td:first-child {
+    display: block;
+    text-align: left;
+    font-weight: 600;
+    padding-bottom: 6px;
+  }
+  .table-wrap td:first-child::before,
+  .table-wrap td[data-label='']::before {
+    display: none;
+  }
+  .table-wrap td[data-label=''] {
+    text-align: left;
+  }
+}
+
+.stage-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+.chip-count {
+  opacity: 0.7;
+  margin-left: 2px;
+}
+@media (max-width: 760px) {
+  .board {
+    grid-template-columns: 1fr !important;
+    overflow: visible;
+  }
+}
+@media (max-width: 760px) {
+  .segmented {
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+  /* Filter menus open as a sheet above the tray, full width, instead of off the screen's edge. */
+  .dropdown-menu {
+    position: fixed;
+    top: auto;
+    left: 10px;
+    right: 10px;
+    bottom: calc(80px + env(safe-area-inset-bottom));
+    min-width: 0 !important;
+    max-height: 60vh !important;
+    z-index: 75;
+    border-radius: 16px;
+    box-shadow: 0 12px 40px rgba(15, 23, 42, 0.22);
+  }
+  /* Inputs at 16px so iOS/Android browsers don't zoom in when one is focused. */
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+  .btn {
+    min-height: 38px;
+  }
+}
+@media (max-width: 760px) {
+  /* Person page: compact header that stays put, topics as wrapping chips, thread at full width. */
+  .person-page .profile {
+    position: static;
+    padding: 12px 14px;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+  .profile .conv-avatar {
+    width: 44px !important;
+    height: 44px !important;
+    font-size: 16px !important;
+  }
+  .profile-main {
+    min-width: 0;
+    flex-basis: calc(100% - 110px);
+  }
+  .profile-main h1 {
+    font-size: 19px;
+  }
+  /* Back, avatar and name on one row; facts, then buttons and switches below at full width. */
+  .person-page .profile {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    align-items: start;
+  }
+  .profile-main {
+    flex-basis: auto;
+  }
+  .profile-meta,
+  .profile-actions {
+    grid-column: 1 / -1;
+  }
+  .profile-main .profile-meta {
+    margin-top: 6px;
+  }
+  .profile-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+  }
+  .profile-actions .switch-row {
+    flex-basis: 100%;
+  }
+  .topic-nav {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+  .topic-link {
+    max-width: 100%;
+  }
+  .topic-link-when {
+    display: none;
+  }
+  .tl {
+    padding-left: 18px;
+  }
+  .tl-dot {
+    left: -16px;
+  }
+  .tl::before {
+    left: 3px;
+  }
+  .topic-head {
+    flex-wrap: wrap;
+  }
+  .bubble {
+    max-width: 88%;
+  }
+}
+@media (max-width: 760px) {
+  .switch-row {
+    white-space: nowrap;
+  }
+}
+
+/* Conferences app */
+.conf-row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--border);
+}
+.conf-row-main {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.kiosk-exit {
+  display: block;
+  margin: 28px auto 0;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+.conf-shell {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: calc(16px + env(safe-area-inset-top)) 14px calc(24px + env(safe-area-inset-bottom));
+}
+.conf-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}

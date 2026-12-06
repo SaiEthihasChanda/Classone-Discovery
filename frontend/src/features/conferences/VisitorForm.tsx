@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { api } from '../../api/client';
 import { useAsync } from '../../hooks/useAsync';
 
@@ -8,11 +8,25 @@ const EMPTY = { name: '', email: '', phone: '', designation: '', institution: ''
 /** What a stall visitor sees: the form, then a thank-you. No navigation, no sign-in, nothing else. */
 export function VisitorForm() {
   const { token = '' } = useParams<{ token: string }>();
+  // Visitor mode: the stall's own phone or tablet, handed to one visitor after another.
+  const kiosk = useSearchParams()[0].get('kiosk') === '1';
+  const navigate = useNavigate();
   const { data, error } = useAsync(() => api.conferenceForm(token), [token]);
   const [form, setForm] = useState(EMPTY);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [done, setDone] = useState(false);
+  const next = () => {
+    setForm(EMPTY);
+    setDone(false);
+    window.scrollTo(0, 0);
+  };
+  // In visitor mode the thank-you clears itself for the next person.
+  useEffect(() => {
+    if (!kiosk || !done) return;
+    const t = setTimeout(next, 8000);
+    return () => clearTimeout(t);
+  }, [kiosk, done]);
   const set = (k: keyof typeof EMPTY) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setForm({ ...form, [k]: e.target.value });
 
   async function submit(e: React.FormEvent) {
@@ -40,6 +54,7 @@ export function VisitorForm() {
           <>
             <h1>Thank you</h1>
             <p>Your details are with the Class One Systems team. We will be in touch soon.</p>
+            {kiosk && <button className="btn btn-primary" onClick={next}>Next visitor</button>}
           </>
         )}
         {data?.open && !done && (
@@ -60,6 +75,11 @@ export function VisitorForm() {
             {err && <p style={{ color: '#b42318' }}>{err}</p>}
             <button className="btn btn-primary" type="submit" disabled={busy}>{busy ? 'Sending…' : 'Submit'}</button>
           </form>
+        )}
+        {kiosk && (
+          <button className="link-btn kiosk-exit" onClick={() => window.confirm('Leave visitor mode?') && navigate('/')}>
+            Staff: leave visitor mode
+          </button>
         )}
       </div>
     </div>

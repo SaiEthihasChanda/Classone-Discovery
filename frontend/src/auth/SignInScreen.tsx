@@ -1,14 +1,14 @@
 import { useAuth } from './AuthProvider';
 
 /** Full-page gate shown when signed out, waiting for a role, or unable to reach the API. */
-export function SignInScreen() {
+export function SignInScreen({ appName = 'ClassOne Discovery' }: { appName?: string }) {
   const { status, me, error, signIn, signOut } = useAuth();
 
   return (
     <div className="auth-screen">
       <div className="auth-card">
         <img src="/brand/app-icon.svg" alt="" className="auth-logo" />
-        <h1>ClassOne Discovery</h1>
+        <h1>{appName}</h1>
         <p className="auth-by">by Class One Systems</p>
 
         {status === 'loading' && <p className="muted">Checking your sign-in…</p>}

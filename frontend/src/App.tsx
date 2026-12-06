@@ -18,6 +18,7 @@ import { Icon } from './components/ui';
 import { api } from './api/client';
 import { AnimatePresence, MotionConfig, motion, pageMotion, softSpring } from './components/motion';
 import { useAsync } from './hooks/useAsync';
+import { useTableLabels } from './hooks/useTableLabels';
 
 /** Old /leads/:id links open the same lead in the side panel. */
 function LeadRedirect() {
@@ -25,8 +26,8 @@ function LeadRedirect() {
   return <Navigate to={`/leads?status=all&open=${id}`} replace />;
 }
 
-function Sidebar() {
-  const { me, signOut } = useAuth();
+/** Live counts on the two inboxes, shared by the sidebar and the phone tray. */
+function useNavCounts() {
   const { pathname } = useLocation();
   // Small live counts on the two inboxes: refreshed on every page change and every 10 s,
   // so approving leads or sending drafts (here or by the conveyor) shows up without a reload.
@@ -39,7 +40,20 @@ function Sidebar() {
     const t = setInterval(reload, 10_000);
     return () => clearInterval(t);
   }, [reload]);
+  return counts;
+}
 
+function initialsOf(me: ReturnType<typeof useAuth>['me']): string {
+  return (me?.name ?? me?.email ?? '?')
+    .split(/[\s@.]+/)
+    .slice(0, 2)
+    .map((s) => s[0]?.toUpperCase())
+    .join('');
+}
+
+function Sidebar() {
+  const { me, signOut } = useAuth();
+  const counts = useNavCounts();
   const items: Array<{ to: string; label: string; icon: string; count?: number }> = [
     { to: '/home', label: 'Home', icon: 'home' },
     { to: '/prospects', label: 'Prospects', icon: 'prospects' },
@@ -49,11 +63,7 @@ function Sidebar() {
     { to: '/schedules', label: 'Schedules', icon: 'calendar' },
     { to: '/admin', label: 'Admin', icon: 'admin' },
   ];
-  const initials = (me?.name ?? me?.email ?? '?')
-    .split(/[\s@.]+/)
-    .slice(0, 2)
-    .map((s) => s[0]?.toUpperCase())
-    .join('');
+  const initials = initialsOf(me);
 
   return (
     <nav className="sidebar">
@@ -105,6 +115,73 @@ function Sidebar() {
   );
 }
 
+/** Phones: the four daily tabs in a bottom tray, everything else under More. */
+function BottomTray() {
+  const { me, signOut } = useAuth();
+  const counts = useNavCounts();
+  const { pathname } = useLocation();
+  const [moreOpen, setMoreOpen] = useState(false);
+  useEffect(() => setMoreOpen(false), [pathname]);
+  const tabs: Array<{ to: string; label: string; icon: string; count?: number }> = [
+    { to: '/home', label: 'Home', icon: 'home' },
+    { to: '/leads', label: 'CRM', icon: 'leads', count: counts?.review },
+    { to: '/conversations', label: 'Chats', icon: 'chat', count: counts?.conversations },
+    { to: '/schedules', label: 'Schedules', icon: 'calendar' },
+  ];
+  const more = [
+    { to: '/prospects', label: 'Prospects', icon: 'prospects' },
+    { to: '/campaigns', label: 'Campaigns', icon: 'megaphone' },
+    { to: '/admin', label: 'Admin', icon: 'admin' },
+  ];
+  const moreActive = more.some((m) => pathname.startsWith(m.to));
+  return (
+    <>
+      <AnimatePresence>
+        {moreOpen && (
+          <motion.div className="tray-sheet-backdrop" onClick={() => setMoreOpen(false)} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+            <motion.div className="tray-sheet" onClick={(e) => e.stopPropagation()} initial={{ y: 40, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 40, opacity: 0 }} transition={softSpring}>
+              <div className="tray-sheet-user">
+                <div className="avatar">{me?.photoUrl ? <img src={me.photoUrl} alt="" referrerPolicy="no-referrer" /> : initialsOf(me)}</div>
+                <div className="sidebar-user">
+                  <strong>{me?.name ?? me?.email}</strong>
+                  <span>{me?.role}</span>
+                </div>
+              </div>
+              {more.map((m) => (
+                <NavLink key={m.to} to={m.to} className={({ isActive }) => `tray-sheet-link${isActive ? ' active' : ''}`}>
+                  <Icon name={m.icon} size={20} />
+                  {m.label}
+                </NavLink>
+              ))}
+              {me?.authEnabled && (
+                <button className="tray-sheet-link" onClick={() => void signOut()}>
+                  <Icon name="logout" size={20} />
+                  Sign out
+                </button>
+              )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+      <nav className="bottom-tray" aria-label="Main">
+        {tabs.map((t) => (
+          <NavLink key={t.to} to={t.to} className={({ isActive }) => `tray-tab${isActive && !moreOpen ? ' active' : ''}`}>
+            <span className="tray-icon">
+              <Icon name={t.icon} size={22} />
+              {t.count ? <span className="tray-count">{t.count > 99 ? '99+' : t.count}</span> : null}
+            </span>
+            <span>{t.label}</span>
+          </NavLink>
+        ))}
+        <button className={`tray-tab${moreActive || moreOpen ? ' active' : ''}`} onClick={() => setMoreOpen((v) => !v)} aria-expanded={moreOpen}>
+          <span className="tray-icon"><Icon name="more" size={22} /></span>
+          <span>More</span>
+        </button>
+      </nav>
+    </>
+  );
+}
+
 /** Salespeople and admins read and send from their own Gmail; viewers, and servers without Google set up, do not need one. */
 function needsMailbox(me: ReturnType<typeof useAuth>['me'], skipped: boolean): boolean {
   const m = me?.mailbox;
@@ -112,6 +189,7 @@ function needsMailbox(me: ReturnType<typeof useAuth>['me'], skipped: boolean): b
 }
 
 export function App() {
+  useTableLabels();
   const { status, me } = useAuth();
   const [skipped, setSkipped] = useState(() => sessionStorage.getItem('skipMailbox') === '1');
   const { pathname } = useLocation();
@@ -160,6 +238,7 @@ export function App() {
         </Routes>
         </motion.div>
       </main>
+      <BottomTray />
     </div>
     </MotionConfig>
   );

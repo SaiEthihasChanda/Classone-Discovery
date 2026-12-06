@@ -6,14 +6,14 @@ import { VisitorForm } from './VisitorForm';
 
 function Staff() {
   const { status, me, signOut } = useAuth();
-  if (status !== 'ready') return <SignInScreen />;
+  if (status !== 'ready') return <SignInScreen appName="ClassOne Conferences" />;
   if (me?.role === 'viewer') return <div className="empty">Your account can view but not capture. Ask an admin for the sales role.</div>;
   return (
-    <div style={{ maxWidth: 980, margin: '0 auto', padding: '20px 16px' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+    <div className="conf-shell">
+      <div className="conf-bar">
         <img src="/brand/mark-navy.svg" alt="" height={28} />
         <strong style={{ flex: 1 }}>ClassOne Conferences</strong>
-        <span style={{ opacity: 0.7, fontSize: 13 }}>{me?.email}</span>
+        <span className="muted small">{me?.email}</span>
         {me?.authEnabled && <button className="btn" onClick={() => void signOut()}>Sign out</button>}
       </div>
       <ConferencesPage />

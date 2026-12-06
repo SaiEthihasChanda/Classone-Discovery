@@ -43,6 +43,14 @@ const paths: Record<string, ReactNode> = {
   expand: <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />,
   collapse: <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7" />,
   plus: <path d="M12 5v14M5 12h14" />,
+  back: <path d="M15 5l-7 7 7 7" />,
+  more: (
+    <>
+      <circle cx="5" cy="12" r="1.4" />
+      <circle cx="12" cy="12" r="1.4" />
+      <circle cx="19" cy="12" r="1.4" />
+    </>
+  ),
   chat: (
     <>
       <path d="M21 12a8 8 0 0 1-11.7 7.1L4 20.5l1.4-4.9A8 8 0 1 1 21 12z" />
@@ -130,6 +138,10 @@ export function Drawer({
       <div className="scrim" onClick={onClose} />
       <aside className={`drawer${expanded ? ' expanded' : ''}`} role="dialog" aria-modal="true">
         <div className="drawer-head">
+          {/* Phones: the panel fills the screen, so it closes with a back arrow like any app page. */}
+          <button className="icon-btn drawer-back" onClick={onClose} aria-label="Back">
+            <Icon name="back" size={22} />
+          </button>
           <div style={{ minWidth: 0 }}>
             <h2>{title}</h2>
             {subtitle && <p>{subtitle}</p>}

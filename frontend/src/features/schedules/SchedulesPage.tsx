@@ -18,14 +18,18 @@ import { FieldBoard } from './FieldBoard';
 import { MyVisits } from './MyVisits';
 import { RequestsTab } from '../visits/RequestsTab';
 import { TripsTab } from '../visits/TripsTab';
+import { usePhone } from '../../hooks/usePhone';
 import { TYPE_META, dayKey, fmtTime, sameDay } from './scheduleUtils';
 
 type View = 'requests' | 'trips' | 'calendar' | 'field' | 'mine';
 
 export function SchedulesPage() {
   const [params, setParams] = useSearchParams();
-  const view = (params.get('view') as View | null) ?? 'requests';
-  const setView = (v: View) => setParams(v === 'requests' ? {} : { view: v }, { replace: true });
+  // On a phone Schedules is mostly for the field team checking in and out, so it opens on their own visits.
+  const phone = usePhone();
+  const home: View = phone ? 'mine' : 'requests';
+  const view = (params.get('view') as View | null) ?? home;
+  const setView = (v: View) => setParams(v === home ? {} : { view: v }, { replace: true });
   const openTrip = (id: string | null) => setParams(id ? { view: 'trips', trip: id } : { view: 'trips' }, { replace: true });
   return (
     <>
@@ -36,13 +40,23 @@ export function SchedulesPage() {
         </div>
       </div>
       <Tabs<View>
-        items={[
-          { key: 'requests', label: 'Visit requests' },
-          { key: 'trips', label: 'Trips' },
-          { key: 'calendar', label: 'Calendar' },
-          { key: 'field', label: 'Field today' },
-          { key: 'mine', label: 'My visits' },
-        ]}
+        items={
+          phone
+            ? [
+                { key: 'mine', label: 'My visits' },
+                { key: 'field', label: 'Field today' },
+                { key: 'calendar', label: 'Calendar' },
+                { key: 'requests', label: 'Requests' },
+                { key: 'trips', label: 'Trips' },
+              ]
+            : [
+                { key: 'requests', label: 'Visit requests' },
+                { key: 'trips', label: 'Trips' },
+                { key: 'calendar', label: 'Calendar' },
+                { key: 'field', label: 'Field today' },
+                { key: 'mine', label: 'My visits' },
+              ]
+        }
         value={view}
         onChange={setView}
       />

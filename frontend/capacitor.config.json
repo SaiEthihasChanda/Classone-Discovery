@@ -1,6 +1,0 @@
-{
-  "appId": "in.classonesystems.discovery",
-  "appName": "ClassOne Discovery",
-  "webDir": "dist",
-  "android": { "allowMixedContent": false }
-}

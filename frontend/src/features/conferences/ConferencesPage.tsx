@@ -1,8 +1,13 @@
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Capacitor } from '@capacitor/core';
 import { api } from '../../api/client';
 import { ErrorBanner } from '../../components/common';
 import { useAsync } from '../../hooks/useAsync';
 import type { Conference, ConferenceCapture } from '../../types';
+
+/** The visitor form's public address: the website, even when staff are in the Android app. */
+export const formUrl = (token: string) => `${Capacitor.isNativePlatform() ? 'https://classone-conferences.web.app' : location.origin}/f/${token}`;
 
 const EMPTY = { name: '', email: '', phone: '', institution: '', department: '', designation: '', interestedIn: '', note: '' };
 
@@ -11,6 +16,7 @@ const EMPTY = { name: '', email: '', phone: '', institution: '', department: '',
  * person with notes. Everyone captured lands in the CRM waiting for approval.
  */
 export function ConferencesPage() {
+  const navigate = useNavigate();
   const { data, error, reload } = useAsync(() => api.conferences(), []);
   const [openId, setOpenId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
@@ -64,14 +70,15 @@ export function ConferencesPage() {
       <div className="card card-pad" style={{ marginBottom: 16 }}>
         {items.length === 0 && <p>No conferences yet.</p>}
         {items.map((c) => (
-          <div key={c.id} style={{ display: 'flex', gap: 12, alignItems: 'center', padding: '8px 0', borderBottom: '1px solid var(--line, #e5e7eb)' }}>
-            <div style={{ flex: 1 }}>
+          <div key={c.id} className="conf-row">
+            <div className="conf-row-main">
               <strong>{c.name}</strong> {c.active && <span className="badge">On now</span>}
               <div style={{ opacity: 0.7, fontSize: 13 }}>
                 {[c.venue, c.city, c.startsOn && new Date(c.startsOn).toLocaleDateString()].filter(Boolean).join(' · ')} · {c.captured} captured
               </div>
             </div>
-            {c.token && <button className="btn" onClick={() => void navigator.clipboard.writeText(`${location.origin}/f/${c.token}`).then(() => setErr(null))} title={`${location.origin}/f/${c.token}`}>Copy form link</button>}
+            {c.token && <button className="btn" onClick={() => void navigator.clipboard.writeText(formUrl(c.token!)).then(() => setErr(null))} title={formUrl(c.token)}>Copy form link</button>}
+            {c.token && c.active && <button className="btn" onClick={() => navigate(`/f/${c.token}?kiosk=1`)} title="Hand this device to visitors: the form fills the screen and resets after each one">Visitor mode</button>}
             <button className="btn" onClick={async () => { await api.updateConference(c.id, { active: !c.active }); await reload(); }}>{c.active ? 'Switch off' : 'Switch on'}</button>
             <button className="btn btn-primary" onClick={() => setOpenId(openId === c.id ? null : c.id)}>{openId === c.id ? 'Close' : 'Open'}</button>
           </div>

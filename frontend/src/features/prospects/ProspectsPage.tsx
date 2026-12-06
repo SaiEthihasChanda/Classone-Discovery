@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { api, type RosterListParams } from '../../api/client';
 import { useAsync } from '../../hooks/useAsync';
+import { usePhone } from '../../hooks/usePhone';
 import { useAuth } from '../../auth/AuthProvider';
 import { InstrumentBadge, ScorePill, shortInstitute } from '../../components/common';
 import { Icon, Modal, Segmented, Tabs } from '../../components/ui';
@@ -170,6 +171,9 @@ export function ProspectsPage() {
   const [domain, setDomain] = useState<string[]>([]);
   const [minScore, setMinScore] = useState(0);
   const [showExcluded, setShowExcluded] = useState(false);
+  // Phones show one stage at a time, picked from a row of chips, instead of five columns side by side.
+  const phone = usePhone();
+  const [phoneStage, setPhoneStage] = useState<BoardStage>('found');
   const [trigger, setTrigger] = useState(false);
   const [confirmAuto, setConfirmAuto] = useState(false);
   const [version, setVersion] = useState(0);
@@ -334,8 +338,18 @@ export function ProspectsPage() {
               <Column col={{ board: 'excluded', title: 'Excluded', hint: 'Not prospects' }} filters={filters} version={version} mode={mode} selectedId={openId} canRun={false} onOpen={(id) => setQuery({ open: id })} />
             </div>
           ) : (
-            <div className="board five">
-              {COLUMNS.map((col) => (
+            <>
+            {phone && (
+              <div className="stage-chips">
+                {COLUMNS.map((col) => (
+                  <button key={col.board} className={`chip${phoneStage === col.board ? ' active' : ''}`} onClick={() => setPhoneStage(col.board)}>
+                    {col.title} {state ? <span className="chip-count">{(state.stages[col.stage]?.total ?? 0).toLocaleString()}</span> : null}
+                  </button>
+                ))}
+              </div>
+            )}
+            <div className={`board${phone ? '' : ' five'}`}>
+              {COLUMNS.filter((col) => !phone || col.board === phoneStage).map((col) => (
                 <Column
                   key={col.board}
                   col={col}
@@ -352,6 +366,7 @@ export function ProspectsPage() {
                 />
               ))}
             </div>
+            </>
           )}
         </>
       )}
