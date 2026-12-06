@@ -48,7 +48,7 @@ export const STAGES: Exclude<FlowStage, 'done'>[] = ['verify', 'score', 'promote
 const NEXT: Record<Exclude<FlowStage, 'done'>, FlowStage> = { verify: 'score', score: 'promote', promote: 'fill', fill: 'done' };
 /** People processed at once per stage — bounded by outside rate limits (fill reads web pages, politely). */
 /** Units of work in flight per stage — for score a unit is a batch of AI_SCORE_BATCH_SIZE people. */
-const CONCURRENCY: Record<Exclude<FlowStage, 'done'>, number> = { verify: 3, score: 2, promote: 3, fill: 1 };
+const CONCURRENCY: Record<Exclude<FlowStage, 'done'>, number> = { verify: 3, score: 2, promote: 3, fill: 4 };
 const RETRY_MINUTES = [2, 10, 30];
 export const BACKLOG_RUN_ID = 'flow-backlog';
 

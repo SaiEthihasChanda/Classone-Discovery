@@ -177,37 +177,14 @@ export async function fillRoster(options: RosterFillOptions, ctx: JobContext, de
       ctx.log(`${lead.person.name}: already complete — skipped`);
       continue;
     }
-    ctx.log(`${lead.person.name}: missing ${missingFields(lead).join(', ')}${lead.person.orcid ? ' — checking ORCID' : ' — no ORCID to check'}`);
+    ctx.log(`${lead.person.name}: missing ${missingFields(lead).join(', ')}`);
 
-    const fromOrcid = await fillFromOrcid(lead, deps);
-    lead = fromOrcid.lead;
-    if (fromOrcid.filled.length > 0) {
-      summary.filledFromOrcid += 1;
-      ctx.log(`${lead.person.name}: ORCID filled ${fromOrcid.filled.join(', ')}`);
-    } else if (lead.person.orcid) {
-      ctx.log(`${lead.person.name}: ORCID had nothing new to add`);
-    }
-
-    if (scraperUp && missingFields(lead).length > 0) {
-      ctx.log(`${lead.person.name}: still missing ${missingFields(lead).join(', ')} — trying the scraper (institute page, lab site, OA papers)`);
+    // Gemini's web search first (it finds the most, in one call); ORCID and the scraper are the
+    // fallbacks for whatever it misses, or for everything when Gemini is off or past its daily cap.
+    const viaGemini = async () => {
+      ctx.log(`${lead!.person.name}: asking Gemini to web-search ${missingFields(lead!).join(', ')}`);
       try {
-        const result = await enrichLeadFromWeb(lead.id, deps);
-        lead = result.lead;
-        if (result.filled.length > 0) {
-          summary.filledFromWeb += 1;
-          ctx.log(`${lead.person.name}: web filled ${result.filled.join(', ')}`);
-        } else {
-          ctx.log(`${lead.person.name}: the scraper found nothing new`);
-        }
-      } catch (error) {
-        ctx.log(`${lead.person.name}: web enrichment failed — ${error instanceof Error ? error.message : String(error)}`, 'warn');
-      }
-    }
-
-    if (options.useGeminiBackfill && missingFields(lead).length > 0) {
-      ctx.log(`${lead.person.name}: still missing ${missingFields(lead).join(', ')} — asking Gemini to web-search it`);
-      try {
-        const result = await backfillLeadFromGemini(lead.id, deps);
+        const result = await backfillLeadFromGemini(lead!.id, deps);
         lead = result.lead;
         if (result.filled.length > 0) {
           summary.filledFromGemini += 1;
@@ -216,8 +193,40 @@ export async function fillRoster(options: RosterFillOptions, ctx: JobContext, de
           ctx.log(`${lead.person.name}: Gemini backfill found nothing new`);
         }
       } catch (error) {
-        ctx.log(`${lead.person.name}: Gemini backfill failed — ${error instanceof Error ? error.message : String(error)}`, 'warn');
+        ctx.log(`${lead!.person.name}: Gemini backfill failed — ${error instanceof Error ? error.message : String(error)}`, 'warn');
       }
+    };
+    const viaOrcid = async () => {
+      if (!lead!.person.orcid) return;
+      ctx.log(`${lead!.person.name}: still missing ${missingFields(lead!).join(', ')} — checking ORCID`);
+      const fromOrcid = await fillFromOrcid(lead!, deps);
+      lead = fromOrcid.lead;
+      if (fromOrcid.filled.length > 0) {
+        summary.filledFromOrcid += 1;
+        ctx.log(`${lead.person.name}: ORCID filled ${fromOrcid.filled.join(', ')}`);
+      } else {
+        ctx.log(`${lead.person.name}: ORCID had nothing new to add`);
+      }
+    };
+    const viaScraper = async () => {
+      if (!scraperUp) return;
+      ctx.log(`${lead!.person.name}: still missing ${missingFields(lead!).join(', ')} — trying the scraper (institute page, lab site, OA papers)`);
+      try {
+        const result = await enrichLeadFromWeb(lead!.id, deps);
+        lead = result.lead;
+        if (result.filled.length > 0) {
+          summary.filledFromWeb += 1;
+          ctx.log(`${lead.person.name}: web filled ${result.filled.join(', ')}`);
+        } else {
+          ctx.log(`${lead.person.name}: the scraper found nothing new`);
+        }
+      } catch (error) {
+        ctx.log(`${lead!.person.name}: web enrichment failed — ${error instanceof Error ? error.message : String(error)}`, 'warn');
+      }
+    };
+    for (const step of options.useGeminiBackfill ? [viaGemini, viaOrcid, viaScraper] : [viaOrcid, viaScraper]) {
+      if (missingFields(lead).length === 0) break;
+      await step();
     }
 
     // Mirror onto the roster member.
