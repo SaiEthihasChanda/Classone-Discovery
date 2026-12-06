@@ -13,6 +13,8 @@ export function createApp() {
     cors({
       origin: env.corsOrigins,
       credentials: true,
+      // The CSV export names its file in Content-Disposition; the page reads it cross-origin.
+      exposedHeaders: ['Content-Disposition', 'X-Export-Truncated'],
     }),
   );
   // Campaign image uploads arrive as base64 JSON: this route alone may be larger.

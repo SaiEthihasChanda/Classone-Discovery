@@ -9,6 +9,8 @@ android {
 
 dependencies {
     implementation project(':capacitor-firebase-authentication')
+    implementation project(':capacitor-filesystem')
+    implementation project(':capacitor-share')
 
 }
 

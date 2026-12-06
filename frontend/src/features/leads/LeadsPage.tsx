@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { api, type BrandOption, type LeadListParams } from '../../api/client';
+import { saveFile } from '../../lib/saveFile';
 import { useAsync } from '../../hooks/useAsync';
 import { EmptyState, ErrorBanner, InstrumentBadge, Loading, ScorePill, StatusBadge, shortInstitute } from '../../components/common';
 import { Icon, Segmented, Tabs } from '../../components/ui';
@@ -11,17 +12,6 @@ import { AnimatePresence, cardMotion, motion } from '../../components/motion';
 const PAGE_SIZE = 24;
 
 /** Hands a blob to the browser as a file download. */
-function saveBlob(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-}
-
 /**
  * Multi-select of instrument brands, as a dropdown of checkboxes.
  *
@@ -220,7 +210,7 @@ export function LeadsPage() {
     setBusy('export');
     try {
       const { blob, filename } = await api.exportLeadsCsv(filters);
-      saveBlob(blob, filename);
+      await saveFile(blob, filename);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Export failed');
     } finally {
