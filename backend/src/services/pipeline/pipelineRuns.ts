@@ -185,9 +185,42 @@ export async function fireDueSchedules(now = new Date(), start: typeof startFlow
   return fired;
 }
 
+/** How recent an interrupted run must be to start again on its own after a restart. */
+const RESUME_WITHIN_MS = 24 * 3_600_000;
+
+/**
+ * Runs live in this process's memory, so a restart (a deploy, a crash) ends them mid-way while
+ * their history still says "running" — forever. At boot nothing can be running yet: every such
+ * run is marked as interrupted, and the newest people-finding run from the last day starts again
+ * with the same settings (finding is safe to repeat: people already found are matched, not
+ * duplicated). Older ones are left for someone to start again by hand.
+ */
+export async function resumeInterruptedRuns(start: typeof startFlowRun = startFlowRun): Promise<{ interrupted: number; restarted?: string }> {
+  const stuck = await RosterRunModel.find({ status: 'running' }).sort({ startedAt: -1 }).lean();
+  if (!stuck.length) return { interrupted: 0 };
+  await RosterRunModel.updateMany(
+    { _id: { $in: stuck.map((r) => r._id) } },
+    { $set: { status: 'failed', error: 'Interrupted by a server restart', finishedAt: new Date() } },
+  );
+  const newest = stuck.find(
+    (r) => r.kind === 'roster_build' && (r.options as { flow?: boolean } | undefined)?.flow && Date.now() - new Date(r.startedAt).getTime() < RESUME_WITHIN_MS,
+  );
+  const config = newest ? runConfigSchema.safeParse(newest.options) : undefined;
+  if (!newest || !config?.success) return { interrupted: stuck.length };
+  const o = newest.options as { notifyEmail?: string; scheduleId?: string; label?: string };
+  const job = await start(
+    { ...config.data, label: config.data.label ? `${config.data.label} (restarted)` : 'Restarted run' },
+    { triggeredBy: `restart:${String(newest._id)}`, notifyEmail: o.notifyEmail, scheduleId: o.scheduleId },
+  );
+  return { interrupted: stuck.length, restarted: job.id };
+}
+
 let scheduleTimer: NodeJS.Timeout | null = null;
 
 export function startScheduleTicker(): void {
+  void resumeInterruptedRuns()
+    .then((r) => r.interrupted && console.log(`[flow] ${r.interrupted} run(s) were cut off by a restart${r.restarted ? ` — started the latest again as ${r.restarted}` : ''}`))
+    .catch((e) => console.error('[flow] could not check for interrupted runs:', e instanceof Error ? e.message : e));
   const tick = () => void fireDueSchedules().catch((e) => console.error('[schedules] tick failed:', e instanceof Error ? e.message : e));
   tick(); // fires anything missed while the server was off
   scheduleTimer = setInterval(tick, 30_000);
