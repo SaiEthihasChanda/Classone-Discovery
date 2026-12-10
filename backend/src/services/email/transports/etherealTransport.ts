@@ -30,6 +30,7 @@ export class EtherealTransport implements EmailTransport {
     const info = await transporter.sendMail({
       from: `"${env.EMAIL_FROM_NAME}" <${env.EMAIL_FROM_ADDRESS}>`,
       to: message.to,
+      cc: message.cc,
       subject: message.subject,
       text: message.text,
       html: message.html,

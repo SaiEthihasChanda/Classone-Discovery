@@ -17,6 +17,10 @@ const inboundEmailSchema = new Schema(
     rfcMessageId: String,
     from: { type: String, required: true },
     fromName: String,
+    /** Everyone it was addressed to. Unset = read before recipients were recorded. */
+    to: { type: [String], default: undefined },
+    cc: { type: [String], default: undefined },
+    bcc: { type: [String], default: undefined },
     subject: { type: String, default: '' },
     /** The new text only — quoted history below "On … wrote:" is stripped. */
     bodyText: { type: String, default: '' },

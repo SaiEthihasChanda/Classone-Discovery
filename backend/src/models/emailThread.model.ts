@@ -30,6 +30,9 @@ const messageSchema = new Schema(
     aiDraftModel: String,
     rfcMessageId: String,
     fromAddress: String,
+    to: { type: [String], default: undefined },
+    cc: { type: [String], default: undefined },
+    bcc: { type: [String], default: undefined },
     readAt: Date,
     sentBy: String,
     attachments: [{ _id: false, filename: String, mimeType: String, size: Number }],
@@ -50,6 +53,8 @@ const emailThreadSchema = new Schema(
     // lead whose address has capitals still finds their conversations.
     contactEmail: { type: String, index: true, lowercase: true, trim: true },
     contactName: String,
+    /** Every outside person on the conversation's mails (To/Cc/Bcc and senders): it shows under each of them. */
+    participants: { type: [String], default: undefined, index: true },
     // Snapshot so history stays truthful if the lead's email is edited later.
     leadEmailSnapshot: { type: String, required: true, lowercase: true, trim: true },
 
@@ -114,6 +119,7 @@ emailThreadSchema.index({ status: 1, 'followUp.nextCheckAt': 1 });
 emailThreadSchema.index({ leadId: 1, status: 1 });
 // Matching an incoming reply to the conversation it belongs to (services/email/inboxPoller.ts).
 emailThreadSchema.index({ providerThreadId: 1 }, { sparse: true });
+emailThreadSchema.index({ 'messages.rfcMessageId': 1 });
 
 export type EmailThreadDocument = InferSchemaType<typeof emailThreadSchema>;
 export const EmailThreadModel = model('EmailThread', emailThreadSchema);

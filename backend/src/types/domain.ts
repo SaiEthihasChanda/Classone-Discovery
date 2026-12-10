@@ -278,6 +278,7 @@ export type LeadCreateInput = Omit<Lead, 'id' | 'createdAt' | 'updatedAt'>;
 export type ThreadStatus = 'draft' | 'open' | 'replied' | 'closed';
 
 export type ThreadClosedReason =
+  | 'spam'
   | 'replied'
   | 'max_attempts_reached'
   | 'manual'
@@ -315,6 +316,11 @@ export interface ThreadMessage {
   rfcMessageId?: string;
   /** Inbound only: the sender's address, and what the AI read in the mail. */
   fromAddress?: string;
+  /** Everyone the mail was addressed to (unset on mail recorded before this was kept). */
+  to?: string[];
+  cc?: string[];
+  /** Only on our own sent mail. Never used for reply-all. */
+  bcc?: string[];
   /** Inbound: when someone opened it in the app (or it was already read in Gmail). Unset = unread. */
   readAt?: Date;
   /** Outbound: the app user who sent it (manual replies, approvals). */
@@ -359,6 +365,8 @@ export interface EmailThread {
   /** Who the conversation is with (lowercase). Older threads only have leadEmailSnapshot. */
   contactEmail?: string;
   contactName?: string;
+  /** Every outside person on its mails; the conversation shows under each of them. */
+  participants?: string[];
   /** Snapshot of the address used, so history stays truthful if the lead's email is later edited. */
   leadEmailSnapshot: string;
   subjectLine: string;

@@ -2794,3 +2794,8 @@ a.card:hover, button.card:hover { transform: translateY(-2px); box-shadow: 0 10p
   .other-mail-head { grid-template-columns: auto 1fr auto; }
   .other-subject { grid-column: 1 / -1; }
 }
+
+/* Conversations: group mail */
+.reply-to { display: grid; gap: 4px; margin: 8px 0; overflow-wrap: anywhere; }
+.reply-to .switch-row { align-items: flex-start; }
+.tl-recipients, .topic-people { overflow-wrap: anywhere; margin-bottom: 4px; }

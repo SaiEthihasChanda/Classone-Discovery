@@ -19,7 +19,7 @@ import { useAuth } from '../../auth/AuthProvider';
 import { ErrorBanner, Loading, ScorePill, StatusBadge, relativeTime, shortInstitute } from '../../components/common';
 import { Icon, Modal, Segmented } from '../../components/ui';
 import { AnimatePresence, cardMotion, motion } from '../../components/motion';
-import type { CheckInSettings, EmailThread, MailboxImport, OtherMail, OtherMailCategory, Person, PersonDetail } from '../../types';
+import type { CheckInSettings, EmailThread, MailboxImport, OtherMail, OtherMailCategory, Person, PersonDetail, ReplyRecipients } from '../../types';
 
 type QueueItem = Awaited<ReturnType<typeof api.needsYou>>['items'][number];
 
@@ -262,6 +262,9 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
+  const [replyAll, setReplyAll] = useState(false);
+  // A follow-up draft goes to the person the conversation is with; only answers have reply-all.
+  const answering = editing || item.draft?.type === 'response';
 
   const run = async (kind: string, fn: () => Promise<unknown>) => {
     setBusy(kind);
@@ -350,14 +353,16 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
         <p className="muted small">No draft yet — write one, or let the AI suggest it.</p>
       )}
 
+      {can('sales') && answering && <ReplyTo reply={item.reply} all={replyAll} onAll={setReplyAll} />}
+
       {can('sales') && (
         <footer className="queue-actions">
           {editing ? (
-            <button className="btn btn-primary" disabled={!text.trim() || busy !== null} onClick={() => void run('send', () => api.replyOnConversation(item.threadId, text))}>
+            <button className="btn btn-primary" disabled={!text.trim() || busy !== null} onClick={() => void run('send', () => api.replyOnConversation(item.threadId, text, replyAll))}>
               {busy === 'send' ? 'Sending…' : 'Send'}
             </button>
           ) : item.draft ? (
-            <button className="btn btn-primary" disabled={busy !== null} onClick={() => void run('send', () => api.sendWaitingDraft(item.threadId))}>
+            <button className="btn btn-primary" disabled={busy !== null} onClick={() => void run('send', () => api.sendWaitingDraft(item.threadId, replyAll))}>
               {busy === 'send' ? 'Sending…' : 'Send'}
             </button>
           ) : null}
@@ -786,7 +791,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
       </nav>
       <div className="timeline">
         {topics.active.map((t) => (
-          <TopicSection key={t.id} thread={t} person={p} onChanged={reload} />
+          <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} />
         ))}
         {topics.active.length === 0 && <p className="muted">No open conversations.</p>}
         {topics.closed.length > 0 && (
@@ -794,7 +799,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
             <button className="link-btn small" onClick={() => setShowOld(!showOld)}>
               {showOld ? 'Hide' : 'Show'} {topics.closed.length} closed conversation{topics.closed.length === 1 ? '' : 's'}
             </button>
-            {showOld && topics.closed.map((t) => <TopicSection key={t.id} thread={t} person={p} onChanged={reload} />)}
+            {showOld && topics.closed.map((t) => <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} />)}
           </div>
         )}
       </div>
@@ -803,7 +808,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
   );
 }
 
-function TopicSection({ thread: t, person, onChanged }: { thread: EmailThread; person: PersonDetail['person']; onChanged: () => void }) {
+function TopicSection({ thread: t, person, names, onChanged }: { thread: EmailThread; person: PersonDetail['person']; names: Record<string, string>; onChanged: () => void }) {
   const { can } = useAuth();
   const waiting = isWaiting(t);
   const overdue = waiting && Date.now() - new Date(t.awaitingReplySince!).getTime() > 48 * 3_600_000;
@@ -813,6 +818,8 @@ function TopicSection({ thread: t, person, onChanged }: { thread: EmailThread; p
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [allShown, setAllShown] = useState(false);
+  const [replyAll, setReplyAll] = useState(false);
+  const others = (t.participants ?? []).filter((e) => e !== person.email);
   // Long topics show their last few emails; the rest fold away.
   const msgs = allShown ? t.messages : t.messages.slice(-4);
 
@@ -852,6 +859,19 @@ function TopicSection({ thread: t, person, onChanged }: { thread: EmailThread; p
             {t.messages.length} email{t.messages.length === 1 ? '' : 's'} · last {relativeTime(new Date(lastActivity(t)).toISOString())}
             {t.status === 'closed' && t.closedReason ? ` · closed (${t.closedReason.replace(/_/g, ' ')})` : ''}
           </span>
+          {others.length > 0 && (
+            <div className="muted small topic-people">
+              Also on this conversation:{' '}
+              {others.map((e, i) => (
+                <span key={e}>
+                  {i > 0 && ', '}
+                  <Link to={`/conversations?person=${encodeURIComponent(e)}`} title={e}>
+                    {names[e] ?? e}
+                  </Link>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
         {waiting ? (
           <span className={`qstatus ${overdue ? 'late' : 'waiting'}`}>{overdue ? `Overdue · ${waitedFor(t.awaitingReplySince)}` : `Waiting on you · ${waitedFor(t.awaitingReplySince)}`}</span>
@@ -869,7 +889,7 @@ function TopicSection({ thread: t, person, onChanged }: { thread: EmailThread; p
       )}
       <ol className="tl">
         {msgs.map((m) => (
-          <TimelineItem key={m.messageId} m={m} name={person.name} />
+          <TimelineItem key={m.messageId} m={m} name={m.fromAddress && m.fromAddress !== person.email ? (names[m.fromAddress] ?? (others.length ? m.fromAddress : person.name)) : person.name} />
         ))}
       </ol>
 
@@ -879,9 +899,10 @@ function TopicSection({ thread: t, person, onChanged }: { thread: EmailThread; p
         <div className="queue-draft" style={{ margin: '10px 0 0' }}>
           <div className="queue-draft-label">✦ AI draft {t.draftType === 'response' ? '— reply' : t.draftType?.startsWith('follow_up') ? '— follow-up' : t.draftType === 'check_in' ? '— check-in' : t.draftType === 'grant_note' ? '— new grant' : ''}</div>
           <div className="queue-draft-body">{t.draftBody}</div>
+          {can('sales') && t.draftType === 'response' && <ReplyTo reply={t.reply} all={replyAll} onAll={setReplyAll} />}
           {can('sales') && (
             <div className="row" style={{ gap: 8, marginTop: 10 }}>
-              <button className="btn btn-sm btn-primary" disabled={busy !== null} onClick={() => void run('send', () => api.sendWaitingDraft(t.id))}>
+              <button className="btn btn-sm btn-primary" disabled={busy !== null} onClick={() => void run('send', () => api.sendWaitingDraft(t.id, replyAll))}>
                 {busy === 'send' ? 'Sending…' : 'Send'}
               </button>
               <button className="btn btn-sm" disabled={busy !== null} onClick={() => (setText(t.draftBody!), setOpen(true))}>
@@ -901,9 +922,10 @@ function TopicSection({ thread: t, person, onChanged }: { thread: EmailThread; p
         <div className="topic-reply">
           {open ? (
             <>
-              <textarea value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(4, text.split('\n').length + 1))} placeholder={`Reply to ${firstName(person.name)} about this…`} autoFocus />
+              <textarea value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(4, text.split('\n').length + 1))} placeholder={`Reply to ${firstName(t.reply?.name ?? person.name)} about this…`} autoFocus />
+              <ReplyTo reply={t.reply} all={replyAll} onAll={setReplyAll} />
               <div className="row" style={{ gap: 8, marginTop: 8 }}>
-                <button className="btn btn-primary btn-sm" disabled={!text.trim() || busy !== null} onClick={() => void run('send', () => api.replyOnConversation(t.id, text))}>
+                <button className="btn btn-primary btn-sm" disabled={!text.trim() || busy !== null} onClick={() => void run('send', () => api.replyOnConversation(t.id, text, replyAll))}>
                   {busy === 'send' ? 'Sending…' : 'Send reply'}
                 </button>
                 <button className="btn btn-sm ai-btn" disabled={busy !== null} onClick={() => void suggest()}>
@@ -938,6 +960,24 @@ function TopicSection({ thread: t, person, onChanged }: { thread: EmailThread; p
   );
 }
 
+/** Who the reply goes to; on group mail, a switch to copy everyone else in. */
+function ReplyTo({ reply, all, onAll }: { reply?: ReplyRecipients; all: boolean; onAll: (v: boolean) => void }) {
+  if (!reply?.to) return null;
+  return (
+    <div className="reply-to small">
+      <span className="muted">
+        To <strong>{reply.name && reply.name !== reply.to ? `${reply.name} <${reply.to}>` : reply.to}</strong>
+      </span>
+      {reply.cc.length > 0 && (
+        <label className="switch-row">
+          <input type="checkbox" checked={all} onChange={(e) => onAll(e.target.checked)} />
+          Reply all: also {reply.cc.join(', ')}
+        </label>
+      )}
+    </div>
+  );
+}
+
 function TimelineItem({ m, name }: { m: EmailThread['messages'][number]; name: string }) {
   const [open, setOpen] = useState(false);
   const ours = m.direction === 'outbound';
@@ -966,6 +1006,13 @@ function TimelineItem({ m, name }: { m: EmailThread['messages'][number]; name: s
           {!ours && m.intent && m.intent !== 'other' && <span className="intent-pill">{INTENT_LABEL[m.intent]}</span>}
           <span className="muted small">{new Date(m.sentAt).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</span>
         </div>
+        {(m.to?.length ?? 0) + (m.cc?.length ?? 0) + (m.bcc?.length ?? 0) > 1 && (
+          <div className="muted small tl-recipients">
+            To {m.to?.join(', ') || '—'}
+            {m.cc?.length ? ` · Cc ${m.cc.join(', ')}` : ''}
+            {m.bcc?.length ? ` · Bcc ${m.bcc.join(', ')}` : ''}
+          </div>
+        )}
         <div className={`tl-body${long && !open ? ' clamped' : ''}`}>{m.bodyText}</div>
         {long && (
           <button className="link-btn small" onClick={() => setOpen(!open)}>

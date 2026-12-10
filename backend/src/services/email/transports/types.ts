@@ -1,6 +1,7 @@
 /** What every email transport needs to send one message, regardless of provider. */
 export interface EmailMessage {
   to: string;
+  cc?: string[];
   subject: string;
   text: string;
   html?: string;

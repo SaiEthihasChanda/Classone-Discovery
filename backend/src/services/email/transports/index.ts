@@ -43,6 +43,7 @@ function guarded(t: EmailTransport): EmailTransport {
         console.log(`[email] not sent to ${m.to} — a reserved example/test address`);
         return { providerMessageId: `skipped-${Date.now()}` };
       }
+      if (m.cc?.some(isReservedAddress)) m = { ...m, cc: m.cc.filter((a) => !isReservedAddress(a)) };
       if (m.html?.includes(`cid:${LOGO_CID}`) && !m.attachments?.some((a) => a.cid === LOGO_CID)) {
         m = { ...m, attachments: [...(m.attachments ?? []), ...logoAttachment()!] };
       }

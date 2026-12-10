@@ -198,7 +198,7 @@ export async function autoReplyTick(now = new Date()): Promise<number> {
 /** Sends one holding reply if this conversation is due one. Returns whether it sent. */
 async function holdingReplyFor(thread: EmailThread, autoPeople: Set<string>, now: Date): Promise<boolean> {
   {
-    const { email, lead, contact } = await recipientOf(thread);
+    const { email, lead, contact } = await recipientOf(thread, 'answer');
     if (!email || !autoPeople.has(email.toLowerCase()) || contact.doNotContact) return false;
     // One holding reply per message of theirs.
     if (thread.autoReplySentAt && thread.awaitingReplySince && new Date(thread.autoReplySentAt) >= new Date(thread.awaitingReplySince)) return false;

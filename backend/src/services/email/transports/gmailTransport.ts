@@ -30,6 +30,7 @@ async function buildRawMessage(message: EmailMessage, messageId: string, own?: {
     messageId,
     from: own ? `"${own.name ?? own.address}" <${own.address}>` : `"${env.EMAIL_FROM_NAME}" <${env.EMAIL_FROM_ADDRESS}>`,
     to: message.to,
+    cc: message.cc,
     subject: message.subject,
     text: message.text,
     html: message.html,

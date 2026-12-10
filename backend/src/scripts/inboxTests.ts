@@ -464,6 +464,122 @@ export async function runInboxTests(check: Check): Promise<void> {
       await other.decideMailProspect('late.bird@uni.example', 'dismiss');
       assert.ok(!(await other.listMailProspects()).items.some((p) => p.email === 'late.bird@uni.example'));
     });
+
+    await check('To/Cc headers: quoted names with commas, groups and repeats are read correctly', async () => {
+      const { parseAddresses } = await import('../services/email/inboxPoller.js');
+      assert.deepEqual(parseAddresses('"Sharma, Priya" <Priya@x.in>, b@y.in, Team: c@z.in, B <b@y.in>;'), [
+        { email: 'priya@x.in', name: 'Sharma, Priya' },
+        { email: 'b@y.in', name: undefined },
+        { email: 'c@z.in', name: undefined },
+      ]);
+    });
+
+    await check('group mail: shows under everyone on it; a colleague answering is not the lead; the reply goes to them, reply-all to the rest', async () => {
+      const { processSentMail } = await import('../services/email/inboxPoller.js');
+      const { mailboxAddress } = await import('../services/email/mailboxContext.js');
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const { ContactModel } = await import('../models/contact.model.js');
+      const conv = await import('../services/email/conversationService.js');
+      setEmailTransport({ name: 'gmail', send: async (m) => { sent.push(m); return { providerMessageId: `grp-sent-${sent.length}-${Date.now()}`, threadId: m.threadId, rfcMessageId: `<grps${Date.now()}@us>` }; } });
+      const us = mailboxAddress();
+      const a = await repositories.leads.create({
+        status: 'approved',
+        source: { type: 'manual', discoveredAt: new Date() },
+        person: { name: 'Group Lead', normalizedNameKey: normalizeNameKey('Group Lead'), email: 'grp.lead@uni.example' },
+        institution: { name: 'IIT Test' },
+        research: { topics: [], recentPublications: [], recentGrants: [], instruments: [] },
+        aiScoring: { recommendedProductIds: [] },
+        review: {},
+        followUpStatusSummary: 'not_started',
+        tags: ['test'],
+      });
+      const at = (email: string, name?: string) => ({ email, name });
+      await processSentMail({ gmailId: 'grp-1', gmailThreadId: 'gt-grp', rfcMessageId: '<grp1@us>', from: us, subject: 'Demo for your group', bodyText: 'Hello all', receivedAt: new Date(), recipients: { to: [at(us), at('grp.lead@uni.example', 'Group Lead'), at('grp.b@uni.example', 'Bina Rao')], cc: [at('grp.c@uni.example')], bcc: [at('grp.hidden@uni.example')] } });
+      const t1 = (await EmailThreadModel.findOne({ providerThreadId: 'gt-grp' }).lean()) as any;
+      assert.equal(t1.contactEmail, 'grp.lead@uni.example');
+      assert.equal(t1.leadId, a.id);
+      assert.deepEqual([...t1.participants].sort(), ['grp.b@uni.example', 'grp.c@uni.example', 'grp.hidden@uni.example', 'grp.lead@uni.example']);
+      for (const e of ['grp.b@uni.example', 'grp.c@uni.example']) assert.equal((await conv.personDetail(e)).threads[0]!.id, String(t1._id), 'shows under each person');
+
+      // Bina answers in the same Gmail thread.
+      mail('grp.b@uni.example', '[quote_request] Re: Demo', { fromName: 'Bina Rao', gmailThreadId: 'gt-grp', recipients: { to: [at(us)], cc: [at('grp.lead@uni.example'), at('grp.c@uni.example')], bcc: [] } });
+      await pollInbox(source);
+      const b = (await ContactModel.findOne({ email: 'grp.b@uni.example' }).lean()) as any;
+      assert.equal(b.name, 'Bina Rao', "not given the lead's name");
+      assert.notEqual(b.leadId, a.id);
+      assert.equal((await repositories.threads.findById(String(t1._id)))!.leadId, a.id, "still the lead's conversation");
+      const people = await conv.listPeople('all');
+      const row = (e: string) => people.find((p) => p.email === e)!;
+      assert.equal(row('grp.b@uni.example').needsReply, 1);
+      assert.equal(row('grp.lead@uni.example').needsReply, 0, 'waits once, under whoever wrote');
+      assert.equal(row('grp.c@uni.example').leadId, undefined);
+      const item = (await conv.needsYouQueue()).find((i) => i.threadId === String(t1._id))!;
+      assert.equal(item.reply.to, 'grp.b@uni.example');
+      assert.deepEqual([...item.reply.cc].sort(), ['grp.c@uni.example', 'grp.lead@uni.example'], 'never the Bcc, never us');
+
+      sent.length = 0;
+      await approveAndSendOutreach(String(t1._id), { replyAll: true });
+      assert.equal(sent[0]!.to, 'grp.b@uni.example', 'the draft answers whoever wrote');
+      assert.deepEqual([...((sent[0] as any).cc ?? [])].sort(), ['grp.c@uni.example', 'grp.lead@uni.example']);
+      sent.length = 0;
+      await conv.replyOnThread(String(t1._id), 'Just for you');
+      assert.equal(sent[0]!.to, 'grp.b@uni.example');
+      assert.equal((sent[0] as any).cc, undefined, 'only reply-all copies the others');
+
+      // Gmail split the thread: the References header still finds the conversation.
+      const split = mail('grp.c@uni.example', '[other] New subject', { gmailThreadId: 'gt-grp-split', references: ['<grp1@us>'], recipients: { to: [at(us)], cc: [], bcc: [] } });
+      await pollInbox(source);
+      assert.equal(((await InboundEmailModel.findOne({ gmailId: split.gmailId }).lean()) as any).threadId, String(t1._id));
+      // A colleague opting out does not opt the lead out.
+      mail('grp.b@uni.example', '[unsubscribe] stop', { fromName: 'Bina Rao', gmailThreadId: 'gt-grp', recipients: { to: [at(us)], cc: [], bcc: [] } });
+      await pollInbox(source);
+      assert.ok(!(await repositories.leads.findById(a.id))!.doNotContact);
+      assert.equal(((await ContactModel.findOne({ email: 'grp.b@uni.example' }).lean()) as any).doNotContact, true);
+    });
+
+    await check('group mail: a teammate first in To, or answering a customer, never makes it a team conversation; list mail on our own thread is kept', async () => {
+      const { processSentMail, startHistoryImport, historyImportStatus } = await import('../services/email/inboxPoller.js');
+      const { mailboxAddress } = await import('../services/email/mailboxContext.js');
+      const { AppUserModel } = await import('../models/appUser.model.js');
+      const { forgetTeam } = await import('../services/email/teamMembers.js');
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const us = mailboxAddress();
+      await AppUserModel.create({ uid: 'grp-mate', email: 'grp.mate@classone.test', name: 'Mate', role: 'sales' });
+      forgetTeam();
+      const at = (email: string) => ({ email });
+      await processSentMail({ gmailId: 'mt-1', gmailThreadId: 'gt-mate', from: us, subject: 'Quote', bodyText: 'x', receivedAt: new Date(Date.now() - 5000), recipients: { to: [at('grp.mate@classone.test'), at('cust.one@uni.example')], cc: [], bcc: [] } });
+      mail('grp.mate@classone.test', '[other] Adding to this', { gmailThreadId: 'gt-mate', recipients: { to: [at('cust.one@uni.example')], cc: [at(us)], bcc: [] } });
+      await pollInbox(source);
+      const t = (await EmailThreadModel.findOne({ providerThreadId: 'gt-mate' }).lean()) as any;
+      assert.equal(t.contactEmail, 'cust.one@uni.example');
+      assert.ok(!t.team);
+      assert.equal(t.messages.length, 2);
+
+      // History: our mail to a group and the list-headed answers to it, whatever order Gmail lists them in.
+      const old = new Date(Date.now() - 50 * 86_400_000);
+      const hist = new Map<string, any>([
+        ['hl-in', { gmailId: 'hl-in', gmailThreadId: 'gt-list', from: 'cust.two@uni.example', subject: 'Re: hello', bodyText: 'yes', bulkKind: 'promotion', receivedAt: new Date(old.getTime() + 3_600_000), recipients: { to: [at('group@uni.example')], cc: [], bcc: [] } }],
+        ['hl-out', { gmailId: 'hl-out', gmailThreadId: 'gt-list', from: us, subject: 'hello', bodyText: 'hi', receivedAt: old, recipients: { to: [at(us)], cc: [at('cust.two@uni.example'), at('cust.three@uni.example')], bcc: [] } }],
+      ]);
+      const src = { listRecentIds: async () => [], get: async (id: string) => hist.get(id) ?? null, listIdsBetween: async (f: string) => (f === 'sent' ? ['hl-out'] : ['hl-in']) };
+      await startHistoryImport(new Date(old.getTime() - 86_400_000), new Date(), src as never);
+      for (let i = 0; i < 100 && (await historyImportStatus())?.status === 'running'; i++) await new Promise((r) => setTimeout(r, 100));
+      const l = (await EmailThreadModel.findOne({ providerThreadId: 'gt-list' }).lean()) as any;
+      assert.equal(l.messages.length, 2, 'both sides on one conversation');
+      assert.ok(['cust.two@uni.example', 'cust.three@uni.example'].every((e) => l.participants.includes(e)));
+    });
+
+    await check('mail read before recipients were kept is completed from the mailbox', async () => {
+      const { refreshRecipients } = await import('../services/email/inboxPoller.js');
+      const { mailboxAddress } = await import('../services/email/mailboxContext.js');
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const us = mailboxAddress();
+      const m = { gmailId: 'rf-1', gmailThreadId: 'gt-rf', from: us, subject: 'Old group', bodyText: 'x', receivedAt: new Date(Date.now() - 90 * 86_400_000), recipients: { to: [{ email: us }], cc: [{ email: 'rf.one@uni.example' }, { email: 'rf.two@uni.example' }], bcc: [] } };
+      await InboundEmailModel.create({ gmailId: 'rf-1', from: 'unknown', direction: 'outbound', receivedAt: m.receivedAt, status: 'ignored', action: 'No outside recipient' });
+      await refreshRecipients({ listRecentIds: async () => [], get: async (id: string) => (id === 'rf-1' ? m : null) } as never);
+      const t = (await EmailThreadModel.findOne({ providerThreadId: 'gt-rf' }).lean()) as any;
+      assert.deepEqual([...t.participants].sort(), ['rf.one@uni.example', 'rf.two@uni.example']);
+    });
   } finally {
     setTriageFn(null);
     setEmailTransport(null);

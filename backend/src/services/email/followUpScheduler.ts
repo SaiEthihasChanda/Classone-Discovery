@@ -59,7 +59,7 @@ export async function runFollowUpCheck(now = new Date()): Promise<{ drafted: num
           out.closed += 1;
           continue;
         }
-        const { contact } = await recipientOf(thread);
+        const { contact } = await recipientOf(thread, 'outreach');
         if (contact.doNotContact) continue;
         // A draft already waiting: don't overwrite it on every tick.
         if (thread.draftBody) continue;
@@ -79,7 +79,7 @@ export async function runFollowUpCheck(now = new Date()): Promise<{ drafted: num
         const thread = await repositories.threads.findById(String(d._id));
         if (!thread?.draftBody) continue;
         try {
-          const { email, contact } = await recipientOf(thread);
+          const { email, contact } = await recipientOf(thread, 'outreach');
           if (!email || contact.doNotContact) continue;
           if ((await followUpModeFor(email, global)) !== 'auto') continue;
           const draft = { subject: thread.draftSubject ?? thread.subjectLine, body: thread.draftBody, number: thread.draftType === 'follow_up_2' ? 2 : 1 };

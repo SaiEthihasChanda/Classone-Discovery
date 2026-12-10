@@ -22,6 +22,7 @@ import { escapeRegex } from '../../utils/regex.js';
 import { getState, setState } from '../../models/systemState.model.js';
 import { ApiError } from '../../middleware/errorHandler.js';
 import { google, type gmail_v1 } from 'googleapis';
+import addressparser from 'nodemailer/lib/addressparser';
 import { env } from '../../config/env.js';
 import { InboundEmailModel } from '../../models/inboundEmail.model.js';
 import { LeadModel } from '../../models/lead.model.js';
@@ -42,6 +43,11 @@ import { inMailbox, mailboxAddress, mailboxFilter, mailboxKey, mailboxSince, sha
 
 const MAX_ATTEMPTS = 5;
 const DRAFT_FIELDS = ['draftType', 'draftSubject', 'draftBody', 'draftModel', 'draftCreatedAt', 'draftIntent'];
+
+export interface MailAddress {
+  email: string;
+  name?: string;
+}
 
 /** One mail as the poller needs it — what a Gmail message is parsed into. */
 export interface RawMail {
@@ -64,6 +70,10 @@ export interface RawMail {
   /** Sent mail: the (first) recipient. */
   to?: string;
   toName?: string;
+  /** Everyone it was addressed to. */
+  recipients?: { to: MailAddress[]; cc: MailAddress[]; bcc: MailAddress[] };
+  /** Message-IDs it answers (In-Reply-To, References): finds its conversation when Gmail split the thread. */
+  references?: string[];
   attachments?: Array<{ filename: string; mimeType?: string; size?: number }>;
   /** Our own note to the team (X-ClassOne-Notice header): never a conversation. */
   internal?: boolean;
@@ -136,6 +146,17 @@ function parseFrom(header: string): { from: string; fromName?: string } {
   return { from: header.trim().toLowerCase() };
 }
 
+/** Every address in a To/Cc header; quoted names with commas and address groups included. */
+export function parseAddresses(header: string | undefined): MailAddress[] {
+  if (!header) return [];
+  const seen = new Map<string, MailAddress>();
+  for (const a of addressparser(header, { flatten: true })) {
+    const email = a.address?.trim().toLowerCase();
+    if (email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && !seen.has(email)) seen.set(email, { email, name: a.name?.trim() || undefined });
+  }
+  return [...seen.values()];
+}
+
 /** Primary tab only: service notifications, newsletters and promotions are not sales conversations. */
 const INBOX_FILTER = '-category:promotions -category:social -category:updates -category:forums';
 
@@ -199,8 +220,8 @@ function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
       const msg = res.data;
       const headers = new Map((msg.payload?.headers ?? []).map((h) => [h.name?.toLowerCase() ?? '', h.value ?? '']));
       const { from, fromName } = parseFrom(headers.get('from') ?? '');
-      const firstTo = (headers.get('to') ?? '').split(',')[0] ?? '';
-      const { from: to, fromName: toName } = parseFrom(firstTo);
+      const recipients = { to: parseAddresses(headers.get('to')), cc: parseAddresses(headers.get('cc')), bcc: parseAddresses(headers.get('bcc')) };
+      const first = recipients.to[0];
       const plain = partText(msg.payload, 'text/plain') || htmlToText(partText(msg.payload, 'text/html')) || msg.snippet || '';
       return {
         gmailId: msg.id!,
@@ -212,8 +233,10 @@ function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
         bodyText: stripQuoted(plain),
         receivedAt: msg.internalDate ? new Date(Number(msg.internalDate)) : new Date(),
         unread: (msg.labelIds ?? []).includes('UNREAD'),
-        to: to || undefined,
-        toName,
+        to: first?.email,
+        toName: first?.name,
+        recipients,
+        references: `${headers.get('references') ?? ''} ${headers.get('in-reply-to') ?? ''}`.match(/<[^<>\s]+>/g) ?? undefined,
         attachments: attachmentsOf(msg.payload),
         internal: headers.has('x-classone-notice'),
         fromApp: headers.has('x-classone-app'),
@@ -266,14 +289,81 @@ async function createLeadFromMail(mail: RawMail, t: TriageResult, channel?: 'web
 }
 
 /** The conversation a mail belongs to: its Gmail thread, else (no conversation id) the person's newest open one. */
-async function findThread(gmailThreadId: string | undefined, email: string): Promise<EmailThread | null> {
+async function findThread(gmailThreadId: string | undefined, email: string, references?: string[]): Promise<EmailThread | null> {
   if (gmailThreadId) {
     const t = await EmailThreadModel.findOne({ providerThreadId: gmailThreadId, ...mailboxFilter() }).sort({ updatedAt: -1 }).lean();
     if (t) return repositories.threads.findById(String(t._id));
+    // Gmail splits a thread when the subject or the people change; the mail itself still says what it answers.
+    if (references?.length) {
+      const r = await EmailThreadModel.findOne({ 'messages.rfcMessageId': { $in: references }, ...mailboxFilter() }).sort({ updatedAt: -1 }).lean();
+      if (r) return repositories.threads.findById(String(r._id));
+    }
     return null; // a fresh Gmail conversation gets its own thread, so answers go back into it
   }
   const t = await EmailThreadModel.findOne({ $and: [{ $or: [{ contactEmail: email }, { leadEmailSnapshot: email }] }, mailboxFilter()], status: { $ne: 'closed' } }).sort({ updatedAt: -1 }).lean();
   return t ? repositories.threads.findById(String(t._id)) : null;
+}
+
+/** A mail to more people than this is a mass mail: all recipients are recorded, but it shows only under its main one. */
+const GROUP_MAX = 25;
+const addressed = (mail: RawMail) => mail.recipients ?? { to: mail.to ? [{ email: mail.to.toLowerCase(), name: mail.toName }] : [], cc: [], bcc: [] };
+
+/** The recipients who are not us, not teammates and not automated addresses, in To, Cc, Bcc order. */
+async function outsideRecipients(mail: RawMail): Promise<MailAddress[]> {
+  const { to, cc, bcc } = addressed(mail);
+  const out: MailAddress[] = [];
+  for (const a of [...to, ...cc, ...bcc]) {
+    if (a.email === mailboxAddress() || a.email === mailboxKey() || a.email === mail.from || out.some((o) => o.email === a.email)) continue;
+    if ((await isTeamEmail(a.email)) || (await classifyMail({ from: a.email })).category !== 'genuine') continue;
+    out.push(a);
+  }
+  return out;
+}
+
+const recipientFields = (mail: RawMail) => {
+  const r = addressed(mail);
+  return { to: r.to.map((a) => a.email), cc: r.cc.map((a) => a.email), ...(r.bcc.length ? { bcc: r.bcc.map((a) => a.email) } : {}) };
+};
+
+/** Records everyone on the mail on its message and conversation, so it shows under each of them. */
+async function notePeople(threadId: string, mail: RawMail, inbound: boolean): Promise<void> {
+  const set = Object.fromEntries(Object.entries(recipientFields(mail)).map(([k, v]) => [`messages.$.${k}`, v]));
+  await EmailThreadModel.updateOne({ _id: threadId, 'messages.messageId': mail.gmailId }, { $set: set });
+  const outside = await outsideRecipients(mail);
+  const people = outside.length > GROUP_MAX ? [] : outside;
+  const listed = people.map((p) => p.email);
+  if (inbound && !(await isTeamEmail(mail.from))) listed.push(mail.from);
+  if (!listed.length) return;
+  await EmailThreadModel.updateOne({ _id: threadId }, { $addToSet: { participants: { $each: listed } } });
+  for (const p of people) {
+    const own = await findLeadByEmail(p.email);
+    await touchContact(p.email, { name: own?.person.name ?? p.name, leadId: own?.id, lastMessageAt: mail.receivedAt });
+  }
+}
+
+/** A team conversation that now has a customer on it becomes that customer's. */
+async function handToCustomer(thread: EmailThread, customer: MailAddress): Promise<EmailThread> {
+  const lead = await findLeadByEmail(customer.email);
+  const t = await repositories.threads.updateById(
+    thread.id,
+    { contactEmail: customer.email, contactName: lead?.person.name ?? customer.name ?? customer.email, leadEmailSnapshot: customer.email, ...(lead ? { leadId: lead.id } : {}) },
+    { unset: ['team'] },
+  );
+  return t ?? thread;
+}
+
+/** True when the sender is somebody else on this lead's conversation (a colleague in Cc), not the lead on a second address. */
+function isSomeoneElse(mail: RawMail, thread: EmailThread | null, lead: Lead): boolean {
+  const leadEmail = lead.person.email?.toLowerCase();
+  if (!leadEmail || mail.from === leadEmail) return false;
+  if (mail.fromName && normalizeNameKey(mail.fromName) === lead.person.normalizedNameKey) return false;
+  const r = addressed(mail);
+  if ([...r.to, ...r.cc].some((a) => a.email === leadEmail)) return true;
+  // Answering us alone, but an earlier mail was addressed to them next to the lead.
+  return Boolean(thread?.messages.some((m) => {
+    const on = [...(m.to ?? []), ...(m.cc ?? []), ...(m.bcc ?? [])];
+    return on.includes(mail.from) && (on.includes(leadEmail) || m.fromAddress === leadEmail);
+  }));
 }
 
 async function newThread(email: string, name: string | undefined, lead: Lead | null, mail: RawMail, status: EmailThread['status']): Promise<EmailThread> {
@@ -323,7 +413,35 @@ const ACTION_LABEL = {
  * not a lead, is never triaged or answered by the AI, never waits on a reply and never gets follow-ups.
  */
 async function recordTeamMail(mail: RawMail, direction: 'inbound' | 'outbound', other: string, otherName?: string): Promise<void> {
-  let thread = await findThread(mail.gmailThreadId, other);
+  let thread = await findThread(mail.gmailThreadId, other, mail.references);
+  const customers = await outsideRecipients(mail);
+  // A teammate writing on (or to) a customer's conversation: kept there, never turned into a team one.
+  if (customers.length || (thread && !thread.team && !(await isTeamEmail(thread.contactEmail ?? thread.leadEmailSnapshot)))) {
+    if (thread && customers[0] && (await isTeamEmail(thread.contactEmail ?? thread.leadEmailSnapshot))) thread = await handToCustomer(thread, customers[0]);
+    if (!thread) thread = await newThread(customers[0]!.email, customers[0]!.name, await findLeadByEmail(customers[0]!.email), mail, 'replied');
+    await repositories.threads.appendMessage(thread.id, {
+      messageId: mail.gmailId,
+      direction,
+      type: direction === 'inbound' ? 'reply' : 'manual',
+      subject: mail.subject || '(no subject)',
+      bodyText: mail.bodyText || '(empty)',
+      sentAt: mail.receivedAt,
+      rfcMessageId: mail.rfcMessageId,
+      ...(direction === 'inbound' ? { fromAddress: mail.from, readAt: mail.receivedAt } : { draftedBy: 'human' as const, sentBy: 'gmail' }),
+      attachments: mail.attachments?.length ? mail.attachments : undefined,
+    });
+    // The teammate answered the customer: the conversation no longer waits for us.
+    if (customers.length && thread.awaitingReplySince && mail.receivedAt >= new Date(thread.awaitingReplySince)) {
+      await repositories.threads.updateById(thread.id, { status: 'replied' }, { unset: [...DRAFT_FIELDS, 'awaitingReplySince', 'autoReplyDueAt'] });
+    }
+    await notePeople(thread.id, mail, direction === 'inbound');
+    await InboundEmailModel.updateOne(
+      { gmailId: mail.gmailId },
+      { $set: { ...mailFields(mail), direction, leadId: thread.leadId, threadId: thread.id, matchedBy: 'thread', action: 'From a teammate — added to the conversation', status: 'processed' }, $unset: { error: '', category: '' } },
+      { upsert: true },
+    );
+    return;
+  }
   if (!thread) thread = await newThread(other, otherName, null, mail, 'replied');
   await repositories.threads.appendMessage(thread.id, {
     messageId: mail.gmailId,
@@ -356,7 +474,13 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
     return;
   }
   // Promotions, notifications and spam are kept as "Other mail" (readable in Conversations), never a conversation.
-  const sorted = opts.channel === 'website' ? { category: 'genuine' as const, reason: '' } : await classifyMail({ from: mail.from, bulkKind: mail.bulkKind ?? (mail.bulk ? 'promotion' : undefined) });
+  const bulkKind = mail.bulkKind ?? (mail.bulk ? ('promotion' as const) : undefined);
+  let sorted: { category: MailCategory; reason: string } = opts.channel === 'website' ? { category: 'genuine', reason: '' } : await classifyMail({ from: mail.from, bulkKind });
+  // Group mail often arrives through a mailing list: on a conversation we have written in, it is not a newsletter.
+  if (sorted.category !== 'genuine' && bulkKind && (await classifyMail({ from: mail.from })).category === 'genuine') {
+    const known = await findThread(mail.gmailThreadId, mail.from, mail.references);
+    if (known && mail.gmailThreadId && known.closedReason !== 'spam' && known.messages.some((m) => m.direction === 'outbound')) sorted = { category: 'genuine', reason: '' };
+  }
   if (sorted.category !== 'genuine') {
     if (isBounce(mail.from) && mail.gmailThreadId) {
       // Our mail bounced: close that conversation, the address is bad.
@@ -370,8 +494,12 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
   if (await isTeamEmail(mail.from)) return recordTeamMail(mail, 'inbound', mail.from, mail.fromName);
 
   // 1. Which conversation and person.
-  let thread = await findThread(mail.gmailThreadId, mail.from);
+  let thread = await findThread(mail.gmailThreadId, mail.from, mail.references);
+  if (thread?.team) thread = await handToCustomer(thread, { email: mail.from, name: mail.fromName });
   let lead: Lead | null = thread?.leadId ? await repositories.leads.findById(thread.leadId) : null;
+  // From here on `lead` is the sender's own: a colleague answering on a lead's conversation is not that lead.
+  const other = Boolean(lead && isSomeoneElse(mail, thread, lead));
+  if (other) lead = null;
   let matchedBy: 'thread' | 'email' | 'new_lead' | 'contact' = 'thread';
   if (!lead) {
     lead = await findLeadByEmail(mail.from);
@@ -404,7 +532,7 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
   if (!lead) await noteProspect(mail.from, mail.receivedAt);
   const freshThread = !thread;
   if (!thread) thread = await newThread(mail.from, name, lead, mail, 'replied');
-  else if (lead && !thread.leadId) await repositories.threads.updateById(thread.id, { leadId: lead.id });
+  else if (lead && !thread.leadId && (!thread.contactEmail || thread.contactEmail === mail.from)) await repositories.threads.updateById(thread.id, { leadId: lead.id });
 
   // 3. Record it on the thread.
   await repositories.threads.appendMessage(thread.id, {
@@ -422,6 +550,7 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
     // Already opened in Gmail itself: don't count it as unread here.
     ...(mail.unread === false ? { readAt: mail.receivedAt } : {}),
   });
+  await notePeople(thread.id, mail, true);
 
   // 4. Act on it. A message that wants an answer starts (or keeps) the "waiting for us" clock.
   const now = new Date();
@@ -441,7 +570,8 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
     }
     action = 'ooo';
   } else if (triage.intent === 'unsubscribe') {
-    await repositories.threads.updateById(thread.id, { ...base, status: 'closed', closedReason: 'replied', followUp: { replyDetected: true, replyDetectedAt: now, replyDetectionMethod: 'gmail' } }, { unset: DRAFT_FIELDS });
+    // Only their own conversation closes: a colleague opting out must not end it for the main person.
+    if (!other) await repositories.threads.updateById(thread.id, { ...base, status: 'closed', closedReason: 'replied', followUp: { replyDetected: true, replyDetectedAt: now, replyDetectionMethod: 'gmail' } }, { unset: DRAFT_FIELDS });
     if (lead) await repositories.leads.updateById(lead.id, { doNotContact: true, followUpStatusSummary: 'closed' });
     action = 'unsubscribe';
   } else {
@@ -486,7 +616,7 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
     { gmailId: mail.gmailId },
     {
       $set: { ...mailFields(mail), direction: 'inbound', leadId: lead?.id, threadId: thread.id, matchedBy, intent: triage.intent, summary: triage.summary, urgency: triage.urgency, action: ACTION_LABEL[action], status: 'processed' },
-      $unset: { error: '' },
+      $unset: { error: '', category: '' },
     },
     { upsert: true },
   );
@@ -514,9 +644,10 @@ async function importOldMail(mail: RawMail, thread: EmailThread | null, lead: Le
     attachments: mail.attachments?.length ? mail.attachments : undefined,
     readAt: mail.receivedAt,
   });
+  await notePeople(t.id, mail, true);
   await InboundEmailModel.updateOne(
     { gmailId: mail.gmailId },
-    { $set: { ...mailFields(mail), direction: 'inbound', leadId: lead?.id, threadId: t.id, matchedBy, action: 'Imported from history (no AI)', status: 'processed' }, $unset: { error: '' } },
+    { $set: { ...mailFields(mail), direction: 'inbound', leadId: lead?.id, threadId: t.id, matchedBy, action: 'Imported from history (no AI)', status: 'processed' }, $unset: { error: '', category: '' } },
     { upsert: true },
   );
 }
@@ -527,7 +658,13 @@ async function importOldMail(mail: RawMail, thread: EmailThread | null, lead: Le
  * reply draft that was waiting. No AI involved.
  */
 export async function processSentMail(mail: RawMail, opts: { history?: boolean } = {}): Promise<void> {
-  const to = mail.to?.toLowerCase();
+  const outside = await outsideRecipients(mail);
+  const all = addressed(mail);
+  const mate = [...all.to, ...all.cc].find((a) => a.email !== mailboxAddress() && a.email !== mailboxKey());
+  let thread = await findThread(mail.gmailThreadId, outside[0]?.email ?? mate?.email ?? '', mail.references);
+  // Who it is filed under: the person the conversation is already with, else the first outside recipient.
+  const main = outside.find((p) => p.email === thread?.contactEmail) ?? outside[0];
+  const to = main?.email ?? mate?.email;
   const record = (patch: Record<string, unknown>) =>
     InboundEmailModel.updateOne({ gmailId: mail.gmailId }, { $set: { ...mailFields(mail), from: to ?? 'unknown', direction: 'outbound', ...patch }, $unset: { error: '' } }, { upsert: true });
 
@@ -537,13 +674,15 @@ export async function processSentMail(mail: RawMail, opts: { history?: boolean }
   if (mail.internal) return void (await record({ status: 'ignored', action: 'Team notification' }));
   if (!to || to === mailboxAddress()) return void (await record({ status: 'ignored', action: 'No outside recipient' }));
 
-  if (await isTeamEmail(to)) return recordTeamMail(mail, 'outbound', to, mail.toName);
+  if (!main && (await isTeamEmail(to))) return recordTeamMail(mail, 'outbound', to, mate?.name);
+  // Only automated addresses (a service, a no-reply): not a conversation.
+  if (!main) return void (await record({ status: 'ignored', action: 'No person among the recipients' }));
 
-  let thread = await findThread(mail.gmailThreadId, to);
-  const lead = thread?.leadId ? await repositories.leads.findById(thread.leadId) : await findLeadByEmail(to);
+  if (thread && (await isTeamEmail(thread.contactEmail ?? thread.leadEmailSnapshot))) thread = await handToCustomer(thread, main);
+  const lead = thread?.leadId && (!thread.contactEmail || thread.contactEmail === to) ? await repositories.leads.findById(thread.leadId) : await findLeadByEmail(to);
   const history = opts.history || isBeforeLinking(mail);
-  if (!thread) thread = await newThread(to, mail.toName, lead, mail, history ? 'replied' : 'open');
-  if (!lead) await noteProspect(to, mail.receivedAt);
+  if (!thread) thread = await newThread(to, main.name, lead, mail, history ? 'replied' : 'open');
+  for (const p of outside.length > GROUP_MAX ? [main] : outside) if (!(await findLeadByEmail(p.email))) await noteProspect(p.email, mail.receivedAt);
 
   await repositories.threads.appendMessage(thread.id, {
     messageId: mail.gmailId,
@@ -557,9 +696,10 @@ export async function processSentMail(mail: RawMail, opts: { history?: boolean }
     sentBy: 'gmail',
     attachments: mail.attachments?.length ? mail.attachments : undefined,
   });
+  await notePeople(thread.id, mail, false);
   if (history) {
     // An old message of ours: on the record, but it changes nothing about where the conversation stands now.
-    await touchContact(to, { name: lead?.person.name ?? mail.toName, leadId: lead?.id, lastMessageAt: mail.receivedAt });
+    await touchContact(to, { name: lead?.person.name ?? main.name, leadId: lead?.id, lastMessageAt: mail.receivedAt });
     return void (await record({ status: 'processed', leadId: lead?.id, threadId: thread.id, matchedBy: 'sent', action: 'Imported from history' }));
   }
   await repositories.threads.updateById(
@@ -573,7 +713,7 @@ export async function processSentMail(mail: RawMail, opts: { history?: boolean }
     // Answered from Gmail itself: no longer waiting for us.
     { unset: [...DRAFT_FIELDS, 'awaitingReplySince', 'autoReplyDueAt'] },
   );
-  await touchContact(to, { name: lead?.person.name ?? mail.toName, leadId: lead?.id, lastMessageAt: mail.receivedAt });
+  await touchContact(to, { name: lead?.person.name ?? main.name, leadId: lead?.id, lastMessageAt: mail.receivedAt });
   await record({ status: 'processed', leadId: lead?.id, threadId: thread.id, matchedBy: 'sent', action: 'Sent from Gmail — added to the conversation' });
 }
 
@@ -613,6 +753,7 @@ function mailFields(mail: RawMail) {
     rfcMessageId: mail.rfcMessageId,
     from: mail.from,
     fromName: mail.fromName,
+    ...recipientFields(mail),
     subject: mail.subject,
     bodyText: mail.bodyText,
     receivedAt: mail.receivedAt,
@@ -812,8 +953,14 @@ export async function startHistoryImport(
       state.found = inbox.length + sent.length;
       await setState(IMPORT_KEY, { ...state });
       const sentSet = new Set(sent);
-      const ids = [...inbox, ...sent];
+      // Our own mail first: the conversations we started exist by the time their answers are filed.
+      const ids = [...sent, ...inbox];
+      let rescued = false;
       for (let i = 0; i < ids.length; i += IMPORT_CHUNK) {
+        if (!rescued && i >= sent.length) {
+          rescued = true;
+          await rescueGroupMail(source);
+        }
         const chunk = ids.slice(i, i + IMPORT_CHUNK);
         const r = await exclusive(() => handleIds(source, chunk.filter((id) => !sentSet.has(id)), chunk.filter((id) => sentSet.has(id)), { history: true }));
         state.handled += chunk.length - r.failed;
@@ -834,13 +981,68 @@ export async function startHistoryImport(
 }
 
 /**
+ * Mail filed as a newsletter before the conversation it belongs to was known (group mail through a mailing
+ * list, read before our own sent mail): put on that conversation now.
+ */
+async function rescueGroupMail(source: InboxSource): Promise<void> {
+  const ours = await EmailThreadModel.distinct('providerThreadId', { ...mailboxFilter(), closedReason: { $ne: 'spam' }, 'messages.direction': 'outbound' });
+  const docs = (await InboundEmailModel.find(
+    { ...mailboxFilter(), direction: 'inbound', status: 'ignored', category: { $in: ['promotion', 'notification'] }, gmailThreadId: { $in: ours } },
+    { gmailId: 1 },
+  ).lean()) as Array<{ gmailId: string }>;
+  await readAgain(docs, refile, source);
+}
+
+/** Files a mail afresh, as history. */
+const refile = (mail: RawMail) => (mail.from === mailboxAddress() ? processSentMail(mail, { history: true }) : processMail(mail, { history: true }));
+
+/** Fetches mails again one by one, under Gmail's rate limit and between polls. Returns how many were read. */
+async function readAgain<T extends { gmailId: string }>(docs: T[], fn: (mail: RawMail, doc: T) => Promise<unknown>, source: InboxSource): Promise<number> {
+  let n = 0;
+  for (const d of docs) {
+    try {
+      await exclusive(async () => {
+        const mail = await fetchPolitely(source, d.gmailId);
+        if (!mail) return;
+        await fn(mail, d);
+        n += 1;
+      });
+      await sleep(HISTORY_FETCH_GAP_MS);
+    } catch (error) {
+      console.error(`[inbox] could not read ${d.gmailId} again:`, error instanceof Error ? error.message.split('\n')[0] : error);
+    }
+  }
+  return n;
+}
+
+/**
+ * Mail recorded before every recipient was kept: reads it again for its To/Cc, and files again what was
+ * skipped or treated as team-only because only the first recipient counted. Once per mail.
+ */
+export async function refreshRecipients(source: InboxSource): Promise<void> {
+  const find = { ...mailboxFilter(), to: { $exists: false }, gmailId: { $not: /enquiry:/ } };
+  const AGAIN = ['No outside recipient', 'Team conversation'];
+  const docs = (await InboundEmailModel.find({ ...find, status: 'processed', action: { $nin: AGAIN } }, { gmailId: 1, threadId: 1, direction: 1 }).lean()) as Array<{ gmailId: string; threadId?: string; direction?: string }>;
+  let n = await readAgain(docs, async (mail, d) => {
+    if (d.threadId) await notePeople(d.threadId, mail, d.direction !== 'outbound');
+    await InboundEmailModel.updateOne({ gmailId: d.gmailId }, { $set: recipientFields(mail) });
+  }, source);
+  const skipped = (await InboundEmailModel.find({ ...find, action: { $in: AGAIN } }, { gmailId: 1 }).lean()) as Array<{ gmailId: string }>;
+  n += await readAgain(skipped, refile, source);
+  await rescueGroupMail(source);
+  if (n) console.log(`[inbox] ${mailboxKey()}: recipients read for ${n} earlier mail(s)`);
+}
+
+/**
  * A newly linked mailbox brings its whole history in (no AI, nothing drafted), once. An import cut off by a
  * restart is picked up again — mail already imported is skipped, so that costs only the listing.
  */
 async function ensureFullHistory(key: string): Promise<void> {
   const box = boxes.get(key);
-  if (!box || box.historyChecked || key === sharedMailbox() || !box.ref.since) return;
+  if (!box || box.historyChecked) return;
   box.historyChecked = true;
+  await inMailbox(box.ref, () => refreshRecipients(box.source));
+  if (key === sharedMailbox() || !box.ref.since) return;
   const s = await historyImportStatus(key);
   if (s && s.status !== 'running') return;
   console.log(`[inbox] ${key}: ${s ? 'resuming' : 'starting'} the full history import`);

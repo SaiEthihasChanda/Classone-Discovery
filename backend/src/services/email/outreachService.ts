@@ -11,6 +11,11 @@ import { env } from '../../config/env.js';
 import { repositories } from '../../repositories/index.js';
 import { ApiError } from '../../middleware/errorHandler.js';
 import type { EmailThread, Lead, MessageType } from '../../types/domain.js';
+import { LeadModel } from '../../models/lead.model.js';
+import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
+import { escapeRegex } from '../../utils/regex.js';
+import { sharedMailbox } from './mailboxContext.js';
+import { isTeamEmail } from './teamMembers.js';
 import { ContactModel, touchContact } from '../../models/contact.model.js';
 import { logActivity } from '../activity/activityService.js';
 import { draftOutreachEmail } from './outreachDraftService.js';
@@ -82,7 +87,7 @@ export async function draftOutreachForLead(leadId: string, options: { interactiv
 }
 
 /** Sends a thread's pending draft and records it as a real message. The only path that actually sends email. */
-export async function approveAndSendOutreach(threadId: string, options: { sentBy?: string } = {}): Promise<EmailThread> {
+export async function approveAndSendOutreach(threadId: string, options: { sentBy?: string; replyAll?: boolean } = {}): Promise<EmailThread> {
   const thread = await repositories.threads.findById(threadId);
   if (!thread) throw ApiError.notFound('Thread');
   if (thread.status !== 'draft' || !thread.draftBody || !thread.draftSubject || !thread.draftType) {
@@ -104,6 +109,7 @@ export async function approveAndSendOutreach(threadId: string, options: { sentBy
 
   const updated = await sendOnThread(thread, {
     to: email,
+    cc: options.replyAll && isResponse ? await replyAllCc(thread, email) : undefined,
     subject: thread.draftSubject,
     body: thread.draftBody,
     type: thread.draftType,
@@ -127,10 +133,55 @@ export async function approveAndSendOutreach(threadId: string, options: { sentBy
   return updated;
 }
 
-/** Who a conversation is with: the lead when there is one, else the contact on the thread. */
-export async function recipientOf(thread: EmailThread): Promise<{ email?: string; lead: Lead | null; contact: { name: string; doNotContact: boolean } }> {
+async function leadByEmail(email: string): Promise<Lead | null> {
+  const doc = await LeadModel.findOne({ 'person.email': { $regex: `^${escapeRegex(email)}$`, $options: 'i' } }, { _id: 1 }).lean();
+  return doc ? repositories.leads.findById(String(doc._id)) : null;
+}
+
+/** The outside person who wrote last on a conversation. */
+async function lastWriter(thread: EmailThread): Promise<string | undefined> {
+  for (const m of [...thread.messages].reverse()) {
+    const from = m.direction === 'inbound' ? m.fromAddress?.toLowerCase() : undefined;
+    if (from && !(await isTeamEmail(from))) return from;
+  }
+  return undefined;
+}
+
+/**
+ * Reply-all: everyone else on the latest mail of theirs (or ours, when they never wrote). Never Bcc, never
+ * this mailbox itself, never someone who asked not to be emailed.
+ */
+export async function replyAllCc(thread: EmailThread, to: string): Promise<string[]> {
+  const last = [...thread.messages].reverse().find((m) => m.direction === 'inbound') ?? thread.messages.at(-1);
+  if (!last) return [];
+  const mailbox = thread.mailbox ?? sharedMailbox();
+  const account = await MailboxAccountModel.findOne({ email: mailbox }, { gmailAddress: 1 }).lean();
+  const skip = new Set([to, mailbox, account?.gmailAddress].map((a) => a?.toLowerCase()));
+  const all = [...new Set([last.fromAddress, ...(last.to ?? []), ...(last.cc ?? [])].flatMap((a) => (a ? [a.toLowerCase()] : [])))].filter((a) => !skip.has(a));
+  if (!all.length) return [];
+  const optedOut = new Set((await ContactModel.find({ email: { $in: all }, doNotContact: true }, { email: 1 }).lean()).map((c) => c.email));
+  const ok: string[] = [];
+  for (const a of all) if (!optedOut.has(a) && !(await leadByEmail(a))?.doNotContact) ok.push(a);
+  return ok;
+}
+
+/**
+ * Who a mail on this conversation goes to. An answer goes to whoever wrote last (a colleague may have
+ * answered); a follow-up, check-in or first email goes to the person the conversation is with: the lead when
+ * there is one, else the contact. Without `kind`, the waiting draft decides.
+ */
+export async function recipientOf(thread: EmailThread, kind?: 'answer' | 'outreach'): Promise<{ email?: string; lead: Lead | null; contact: { name: string; doNotContact: boolean } }> {
   const lead = thread.leadId ? await repositories.leads.findById(thread.leadId) : null;
   const email = lead?.person.email ?? thread.contactEmail ?? thread.leadEmailSnapshot;
+  if ((kind ?? (!thread.draftType || thread.draftType === 'response' ? 'answer' : 'outreach')) === 'answer') {
+    const writer = await lastWriter(thread);
+    const own = [email, thread.contactEmail, thread.leadEmailSnapshot].map((a) => a?.toLowerCase());
+    if (writer && !own.includes(writer)) {
+      const theirs = await leadByEmail(writer);
+      const c = (await ContactModel.findOne({ email: writer }).lean()) as { name?: string; doNotContact?: boolean } | null;
+      return { email: writer, lead: theirs, contact: { name: theirs?.person.name ?? c?.name ?? writer, doNotContact: Boolean(theirs?.doNotContact || c?.doNotContact) } };
+    }
+  }
   const contactDoc = email ? ((await ContactModel.findOne({ email: email.toLowerCase() }).lean()) as { name?: string; doNotContact?: boolean } | null) : null;
   return {
     email,
@@ -144,6 +195,7 @@ export async function recipientOf(thread: EmailThread): Promise<{ email?: string
 
 export interface SendOnThreadInput {
   to: string;
+  cc?: string[];
   subject: string;
   body: string;
   html?: string;
@@ -189,6 +241,7 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
   const headerIds = thread.messages.map((m) => m.rfcMessageId).filter((id): id is string => Boolean(id));
   const sent = await transport.send({
     to: input.to,
+    cc: input.cc?.length ? input.cc : undefined,
     subject: input.subject,
     text: input.body,
     html: input.html,
@@ -207,6 +260,8 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
     subject: input.subject,
     bodyText: input.body,
     sentAt: now,
+    to: [input.to.toLowerCase()],
+    cc: input.cc ?? [],
     draftedBy: input.draftedBy,
     approvedBy: 'human',
     sentBy: input.sentBy,

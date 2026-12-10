@@ -259,6 +259,8 @@ export interface PersonDetail {
   };
   lead: { id: string; status: LeadStatus; score?: number; products: string[]; summary?: string; tags: string[] } | null;
   threads: EmailThread[];
+  /** Names of everyone on these conversations, by address. */
+  names?: Record<string, string>;
 }
 
 /** A mail read from the sales inbox (GET /threads/inbox). */
@@ -285,12 +287,22 @@ export interface InboundEmail {
   leadStatus?: string;
 }
 
+export interface ReplyRecipients {
+  to?: string;
+  name?: string;
+  cc: string[];
+}
+
 export interface EmailThread {
   id: string;
   /** Absent for someone not in the CRM — the conversation is with contactEmail. */
   leadId?: string;
   contactEmail?: string;
   contactName?: string;
+  /** Every outside person on its mails. */
+  participants?: string[];
+  /** Who a reply goes to, and who reply-all adds (person page only). */
+  reply?: ReplyRecipients;
   leadEmailSnapshot: string;
   subjectLine: string;
   status: 'draft' | 'open' | 'replied' | 'closed';
@@ -304,6 +316,9 @@ export interface EmailThread {
     bodyText: string;
     sentAt: string;
     fromAddress?: string;
+    to?: string[];
+    cc?: string[];
+    bcc?: string[];
     intent?: string;
     summary?: string;
     readAt?: string;

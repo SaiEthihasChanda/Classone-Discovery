@@ -5,7 +5,7 @@
  * feature gets consistent error messages instead of each fetch call inventing
  * its own handling.
  */
-import type { Conference, ConferenceCapture, InterestDetails, RequestAction, RequestStatus, Trip, VisitPool, VisitRequest, VisitSettings, CampaignResults,  EventInput, FieldPerson,  ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport, OtherMail, OtherMailCategory, MailProspect,
+import type { Conference, ConferenceCapture, InterestDetails, RequestAction, RequestStatus, Trip, VisitPool, VisitRequest, VisitSettings, CampaignResults,  EventInput, FieldPerson,  ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport, OtherMail, OtherMailCategory, MailProspect, ReplyRecipients,
   AudiencePreview,
   Campaign,
   CampaignAudience,
@@ -468,6 +468,7 @@ export const api = {
     request<{
       items: Array<{
         threadId: string;
+        reply?: ReplyRecipients;
         kind: 'reply' | 'followup';
         person: { email: string; name: string; title?: string; institution?: string; isLead: boolean; doNotContact: boolean };
         topic: string;
@@ -514,10 +515,11 @@ export const api = {
     }>(`/public/drafts/${encodeURIComponent(token)}`),
   sendPublicDraft: (token: string) => request<{ ok: true; to: string }>(`/public/drafts/${encodeURIComponent(token)}/send`, { method: 'POST' }),
   markConversationRead: (threadId: string) => request<{ ok: true }>(`/conversations/threads/${threadId}/read`, { method: 'POST' }),
-  replyOnConversation: (threadId: string, body: string) =>
-    request<EmailThread>(`/conversations/threads/${threadId}/reply`, { method: 'POST', body: JSON.stringify({ body }) }),
+  replyOnConversation: (threadId: string, body: string, replyAll = false) =>
+    request<EmailThread>(`/conversations/threads/${threadId}/reply`, { method: 'POST', body: JSON.stringify({ body, replyAll }) }),
   aiDraftReply: (threadId: string) => request<{ body: string; model: string }>(`/conversations/threads/${threadId}/ai-draft`, { method: 'POST' }),
-  sendWaitingDraft: (threadId: string) => request<EmailThread>(`/conversations/threads/${threadId}/send-draft`, { method: 'POST' }),
+  sendWaitingDraft: (threadId: string, replyAll = false) =>
+    request<EmailThread>(`/conversations/threads/${threadId}/send-draft`, { method: 'POST', body: JSON.stringify({ replyAll }) }),
   discardWaitingDraft: (threadId: string) => request<EmailThread>(`/conversations/threads/${threadId}/discard-draft`, { method: 'POST' }),
   composeMessage: (input: { to: string; subject: string; body: string }) =>
     request<EmailThread>('/conversations/compose', { method: 'POST', body: JSON.stringify(input) }),

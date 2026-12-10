@@ -209,8 +209,8 @@ conversationsRouter.post(
 conversationsRouter.post(
   '/threads/:id/reply',
   asyncHandler(async (req, res) => {
-    const body = z.object({ body: z.string().min(1).max(20_000) }).parse(req.body ?? {});
-    res.json(await replyOnThread(threadId(req.params.id), body.body, req.user?.email));
+    const body = z.object({ body: z.string().min(1).max(20_000), replyAll: z.boolean().optional() }).parse(req.body ?? {});
+    res.json(await replyOnThread(threadId(req.params.id), body.body, req.user?.email, body.replyAll));
   }),
 );
 
@@ -235,7 +235,8 @@ conversationsRouter.post(
   '/threads/:id/send-draft',
   asyncHandler(async (req, res) => {
     await assertOwnThreadId(threadId(req.params.id));
-    res.json(await approveAndSendOutreach(threadId(req.params.id), { sentBy: req.user?.email }));
+    const body = z.object({ replyAll: z.boolean().optional() }).parse(req.body ?? {});
+    res.json(await approveAndSendOutreach(threadId(req.params.id), { sentBy: req.user?.email, replyAll: body.replyAll }));
   }),
 );
 

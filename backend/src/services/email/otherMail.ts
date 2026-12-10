@@ -92,13 +92,14 @@ export async function markGenuine(address: string, scope: Scope, by?: string): P
   await EmailThreadModel.updateMany({ $or: [{ contactEmail: rx }, { leadEmailSnapshot: rx }], closedReason: 'spam' }, { $set: { status: 'replied' }, $unset: { closedReason: '' } });
   const docs = (await InboundEmailModel.find({ direction: 'inbound', from: rx, category: { $in: OTHER_CATEGORIES } }).sort({ receivedAt: 1 }).lean()) as any[];
   const accounts = new Map(((await MailboxAccountModel.find({}, { email: 1, gmailAddress: 1 }).lean()) as any[]).map((a) => [a.email, a.gmailAddress as string]));
+  const addr = (list?: string[]) => (list ?? []).map((email) => ({ email }));
   let restored = 0;
   for (const d of docs) {
     const key = d.mailbox ?? sharedMailbox();
     await InboundEmailModel.deleteOne({ _id: d._id });
     await inMailbox({ key, address: accounts.get(key) ?? sharedMailbox() }, () =>
       processMail(
-        { gmailId: d.gmailId, gmailThreadId: d.gmailThreadId, rfcMessageId: d.rfcMessageId, from: d.from, fromName: d.fromName, subject: d.subject ?? '', bodyText: d.bodyText ?? '', receivedAt: new Date(d.receivedAt), unread: false },
+        { gmailId: d.gmailId, gmailThreadId: d.gmailThreadId, rfcMessageId: d.rfcMessageId, from: d.from, fromName: d.fromName, recipients: { to: addr(d.to), cc: addr(d.cc), bcc: addr(d.bcc) }, subject: d.subject ?? '', bodyText: d.bodyText ?? '', receivedAt: new Date(d.receivedAt), unread: false },
         { history: true },
       ),
     );
@@ -168,6 +169,8 @@ export async function backfillOtherMail(): Promise<void> {
   for (const c of people) {
     if (await isTeamEmail(c.email)) continue;
     const messages = await InboundEmailModel.countDocuments({ from: c.email, status: 'processed' });
+    // Only ever in Cc: on record, but not someone we have written with.
+    if (!messages && !(await EmailThreadModel.exists({ contactEmail: c.email }))) continue;
     await ContactModel.updateOne({ email: c.email }, { $set: { 'prospect.status': 'candidate', 'prospect.lastSeenAt': c.lastMessageAt, 'prospect.messages': messages } });
     candidates += 1;
   }

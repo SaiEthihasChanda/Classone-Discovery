@@ -26,7 +26,7 @@ import { isTeamEmail } from './teamMembers.js';
 import { mailboxFilter, mailboxKey, sharedMailbox } from './mailboxContext.js';
 import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 import { draftOutreachEmail } from './outreachDraftService.js';
-import { recipientOf, sendOnNewThread, sendOnThread } from './outreachService.js';
+import { recipientOf, replyAllCc, sendOnNewThread, sendOnThread } from './outreachService.js';
 
 export type PeopleFilter = 'all' | 'needs_reply' | 'overdue' | 'unread' | 'drafts' | 'leads' | 'new';
 
@@ -73,10 +73,22 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
     // Only the signed-in person's own mailbox.
     // Spam conversations are hidden (their mail is under Other mail).
     { $match: { ...mailboxFilter(), closedReason: { $ne: 'spam' } } },
-    { $addFields: { email: emailKey, last: { $arrayElemAt: ['$messages', -1] } } },
+    {
+      $addFields: {
+        owner: emailKey,
+        last: { $arrayElemAt: ['$messages', -1] },
+        writer: { $arrayElemAt: [{ $filter: { input: '$messages', cond: { $eq: ['$$this.direction', 'inbound'] } } }, -1] },
+      },
+    },
+    // A group conversation shows under everyone on it; what waits for us counts under whoever wrote last.
+    { $addFields: { people: { $setUnion: [['$owner'], { $ifNull: ['$participants', []] }] } } },
+    { $addFields: { email: '$people', holder: { $cond: [{ $in: ['$writer.fromAddress', '$people'] }, '$writer.fromAddress', '$owner'] } } },
+    { $unwind: '$email' },
     {
       $addFields: {
         lastAt: { $ifNull: ['$last.sentAt', '$updatedAt'] },
+        mine: { $eq: ['$email', '$holder'] },
+        isOwner: { $eq: ['$email', '$owner'] },
         unread: { $size: { $filter: { input: '$messages', cond: { $and: [{ $eq: ['$$this.direction', 'inbound'] }, { $not: ['$$this.readAt'] }] } } } },
         // Waiting for a real answer from us (an automatic holding reply doesn't count as one).
         waiting: { $cond: [{ $and: [{ $ne: [{ $ifNull: ['$awaitingReplySince', null] }, null] }, { $ne: ['$status', 'closed'] }] }, 1, 0] },
@@ -86,6 +98,7 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
         hasDraft: { $cond: [{ $and: [{ $eq: ['$status', 'draft'] }, { $ne: [{ $ifNull: ['$draftBody', null] }, null] }] }, 1, 0] },
       },
     },
+    { $addFields: Object.fromEntries(['unread', 'waiting', 'late', 'hasDraft'].map((f) => [f, { $cond: ['$mine', `$${f}`, 0] }])) },
     { $sort: { lastAt: -1 } },
     {
       $group: {
@@ -94,15 +107,15 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
         unread: { $sum: '$unread' },
         needsReply: { $sum: '$waiting' },
         overdue: { $sum: '$late' },
-        waitingSince: { $min: { $cond: [{ $ne: ['$status', 'closed'] }, '$awaitingReplySince', null] } },
-        autoReplyDueAt: { $min: '$autoReplyDueAt' },
+        waitingSince: { $min: { $cond: [{ $and: ['$mine', { $ne: ['$status', 'closed'] }] }, '$awaitingReplySince', null] } },
+        autoReplyDueAt: { $min: { $cond: ['$mine', '$autoReplyDueAt', null] } },
         drafts: { $sum: '$hasDraft' },
         lastAt: { $first: '$lastAt' },
         lastSnippet: { $first: { $ifNull: ['$last.bodyText', '$draftBody'] } },
         lastSubject: { $first: { $ifNull: ['$last.subject', '$subjectLine'] } },
         lastDirection: { $first: '$last.direction' },
-        leadId: { $max: '$leadId' },
-        contactName: { $max: '$contactName' },
+        leadId: { $max: { $cond: ['$isOwner', '$leadId', null] } },
+        contactName: { $max: { $cond: ['$isOwner', '$contactName', null] } },
         team: { $max: { $cond: ['$team', 1, 0] } },
       },
     },
@@ -175,12 +188,14 @@ export async function conversationSummary(): Promise<{ unreadPeople: number; dra
 /** One person: their details, lead summary and every conversation with its messages. */
 export async function personDetail(email: string) {
   const key = email.trim().toLowerCase();
-  const threadDocs = await EmailThreadModel.find({ $and: [{ $or: [{ contactEmail: key }, { leadEmailSnapshot: key }] }, mailboxFilter()] }).lean();
+  const threadDocs = await EmailThreadModel.find({ $and: [{ $or: [{ contactEmail: key }, { leadEmailSnapshot: key }, { participants: key }] }, mailboxFilter()] }).lean();
   const threads = (await Promise.all(threadDocs.map((t) => repositories.threads.findById(String(t._id))))).filter((t): t is EmailThread => Boolean(t));
   const lastAt = (t: EmailThread) => new Date(t.messages.at(-1)?.sentAt ?? t.draftCreatedAt ?? t.updatedAt).getTime();
   threads.sort((a, b) => lastAt(b) - lastAt(a));
 
-  const leadId = threads.find((t) => t.leadId)?.leadId;
+  // On a group conversation the lead and the name belong to the person it is with, not to everyone on it.
+  const owned = threads.filter((t) => [t.contactEmail, t.leadEmailSnapshot].some((e) => e?.toLowerCase() === key));
+  const leadId = owned.find((t) => t.leadId)?.leadId;
   const lead = leadId ? await repositories.leads.findById(leadId) : await findLeadByEmail(key);
   const contact = (await ContactModel.findOne({ email: key }).lean()) as Record<string, any> | null;
   const products = lead?.aiScoring.recommendedProductIds?.length
@@ -190,7 +205,7 @@ export async function personDetail(email: string) {
   return {
     person: {
       email: key,
-      name: lead?.person.name ?? contact?.name ?? threads[0]?.contactName ?? key,
+      name: lead?.person.name ?? contact?.name ?? owned[0]?.contactName ?? key,
       title: lead?.person.title ?? contact?.title,
       institution: lead?.institution.name ?? contact?.institution,
       department: lead?.institution.department ?? contact?.department,
@@ -204,8 +219,28 @@ export async function personDetail(email: string) {
     lead: lead
       ? { id: lead.id, status: lead.status, score: lead.aiScoring.relevanceScore, products, summary: lead.research.summary, tags: lead.tags }
       : null,
-    threads,
+    threads: await Promise.all(threads.map(async (t) => ({ ...t, reply: await replyRecipients(t) }))),
+    /** Names of everyone on these conversations, by address. */
+    names: await namesOf(threads.flatMap((t) => [...(t.participants ?? []), ...t.messages.map((m) => m.fromAddress ?? '')])),
   };
+}
+
+export interface ReplyRecipients {
+  to?: string;
+  name?: string;
+  cc: string[];
+}
+
+/** Who a reply on this conversation goes to, and who reply-all adds. */
+async function replyRecipients(thread: EmailThread): Promise<ReplyRecipients> {
+  const { email, contact } = await recipientOf(thread, 'answer');
+  return { to: email, name: contact.name, cc: email ? await replyAllCc(thread, email) : [] };
+}
+
+async function namesOf(emails: string[]): Promise<Record<string, string>> {
+  const list = [...new Set(emails.filter(Boolean).map((e) => e.toLowerCase()))];
+  const docs = (await ContactModel.find({ email: { $in: list } }, { email: 1, name: 1 }).lean()) as Array<{ email: string; name?: string | null }>;
+  return Object.fromEntries(docs.flatMap((d) => (d.name ? [[d.email, d.name] as const] : [])));
 }
 
 async function findLeadByEmail(email: string): Promise<Lead | null> {
@@ -233,16 +268,16 @@ export async function markThreadRead(threadId: string): Promise<void> {
 }
 
 /** A reply typed in Conversations — sent now, threaded under the conversation. Clears any waiting AI draft. */
-export async function replyOnThread(threadId: string, body: string, sentBy?: string): Promise<EmailThread> {
+export async function replyOnThread(threadId: string, body: string, sentBy?: string, replyAll = false): Promise<EmailThread> {
   const thread = await repositories.threads.findById(threadId);
   assertOwnThread(thread);
   if (!body.trim()) throw new ApiError(400, 'Write something first.');
-  const { email } = await recipientOf(thread);
+  const { email } = await recipientOf(thread, 'answer');
   if (!email) throw new ApiError(400, "This conversation has no email address — can't send.");
   const lastSubject = [...thread.messages].reverse().find((m) => m.subject)?.subject ?? thread.subjectLine;
   const subject = /^re:/i.test(lastSubject) ? lastSubject : `Re: ${lastSubject}`;
   await markThreadRead(thread.id);
-  return sendOnThread(thread, { to: email, subject, body: body.trim(), type: 'manual', draftedBy: 'human', sentBy, ...(thread.team ? { noFollowUp: true } : {}) });
+  return sendOnThread(thread, { to: email, cc: replyAll ? await replyAllCc(thread, email) : undefined, subject, body: body.trim(), type: 'manual', draftedBy: 'human', sentBy, ...(thread.team ? { noFollowUp: true } : {}) });
 }
 
 /** A new conversation with anyone — a lead or someone new (who becomes a contact). */
@@ -280,7 +315,7 @@ export async function composeMessage(input: { to: string; subject: string; body:
 export async function aiDraftForThread(threadId: string): Promise<{ body: string; model: string }> {
   const thread = await repositories.threads.findById(threadId);
   assertOwnThread(thread);
-  const { email, lead } = await recipientOf(thread);
+  const { email, lead } = await recipientOf(thread, 'answer');
   const last = thread.messages.at(-1);
 
   if (last?.direction === 'inbound') {
@@ -373,6 +408,8 @@ export interface QueueItem {
   autoReplyDueAt?: Date;
   autoReplySent: boolean;
   conversations: number;
+  /** Who a reply goes to, and who reply-all adds. */
+  reply: ReplyRecipients;
 }
 
 /**
@@ -389,7 +426,11 @@ export async function needsYouQueue(): Promise<QueueItem[]> {
   const overdueBefore = Date.now() - env.OVERDUE_HOURS * 3_600_000;
   const items: QueueItem[] = [];
   for (const t of threads) {
-    const email = (t.contactEmail ?? t.leadEmailSnapshot ?? '').toLowerCase();
+    const owner = (t.contactEmail ?? t.leadEmailSnapshot ?? '').toLowerCase();
+    const reply = await replyRecipients(t);
+    // A reply belongs to whoever wrote last on a group conversation; a follow-up to the person it is with.
+    const writer = t.awaitingReplySince ? reply.to?.toLowerCase() : undefined;
+    const email = writer && people.has(writer) ? writer : owner;
     const p = people.get(email);
     if (!email) continue;
     const lastIn = [...t.messages].reverse().find((m) => m.direction === 'inbound');
@@ -400,7 +441,7 @@ export async function needsYouQueue(): Promise<QueueItem[]> {
     items.push({
       threadId: t.id,
       kind: waiting ? 'reply' : 'followup',
-      person: { email, name: p?.name ?? t.contactName ?? email, title: p?.title, institution: p?.institution, isLead: Boolean(p?.leadId), doNotContact: Boolean(p?.doNotContact) },
+      person: { email, name: p?.name ?? (email === owner ? t.contactName : undefined) ?? email, title: p?.title, institution: p?.institution, isLead: Boolean(p?.leadId), doNotContact: Boolean(p?.doNotContact) },
       topic: t.subjectLine.replace(/^(re|fwd?):\s*/i, ''),
       waitingSince: t.awaitingReplySince,
       overdue: Boolean(t.awaitingReplySince && new Date(t.awaitingReplySince).getTime() <= overdueBefore),
@@ -409,6 +450,7 @@ export async function needsYouQueue(): Promise<QueueItem[]> {
       autoReplyDueAt: t.autoReplyDueAt,
       autoReplySent: Boolean(t.autoReplySentAt && t.awaitingReplySince && new Date(t.autoReplySentAt) >= new Date(t.awaitingReplySince)),
       conversations: p?.conversations ?? 1,
+      reply,
     });
   }
   const rank = (i: QueueItem) => (i.kind === 'reply' ? new Date(i.waitingSince!).getTime() : Number.MAX_SAFE_INTEGER - 1);
