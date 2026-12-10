@@ -35,6 +35,8 @@ const inboundEmailSchema = new Schema(
 
     /** processed | failed (AI or matching error — retried on later polls) | ignored (our own / automated mail) */
     status: { type: String, enum: ['processed', 'failed', 'ignored'], required: true, index: true },
+    /** Other mail (services/email/mailClassifier.ts): promotions, service notifications, spam. Unset = a genuine conversation or our own. */
+    category: { type: String, enum: ['promotion', 'notification', 'spam'], index: true },
     error: String,
     attempts: { type: Number, default: 0 },
   },

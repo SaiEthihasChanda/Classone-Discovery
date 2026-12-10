@@ -13,6 +13,7 @@ import { usePhone } from '../../hooks/usePhone';
 import { useAuth } from '../../auth/AuthProvider';
 import { InstrumentBadge, ScorePill, shortInstitute } from '../../components/common';
 import { Icon, Modal, Segmented, Tabs } from '../../components/ui';
+import { MailProspects } from './MailProspects';
 import { MultiSelect } from '../../components/pickers';
 import { AnimatePresence, cardMotion, motion } from '../../components/motion';
 import type { FacultyMember, FlowStage, PipelineState, RosterConfig, RosterJob } from '../../types';
@@ -161,7 +162,7 @@ export function ProspectsPage() {
   const { can } = useAuth();
   const [params, setParams] = useSearchParams();
   const openId = params.get('open');
-  const view = (params.get('view') as 'board' | 'history' | null) ?? 'board';
+  const view = (params.get('view') as 'board' | 'history' | 'mail' | null) ?? 'board';
   const stageParam = params.get('stage') as FlowStage | null;
 
   const { data: config } = useAsync(() => api.rosterConfig(), []);
@@ -302,10 +303,13 @@ export function ProspectsPage() {
         items={[
           { key: 'board', label: 'Board' },
           { key: 'history', label: 'Runs & schedules' },
+          { key: 'mail', label: 'From your mail' },
         ]}
         value={view}
         onChange={(k) => setQuery({ view: k === 'board' ? null : k })}
       />
+
+      {view === 'mail' && <MailProspects />}
 
       {view === 'history' && config && <RunHistory config={config as RosterConfig} mode={mode} />}
 

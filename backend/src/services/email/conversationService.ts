@@ -71,7 +71,8 @@ const emailKey = { $toLower: { $ifNull: ['$contactEmail', '$leadEmailSnapshot'] 
 export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<Person[]> {
   const rows = (await EmailThreadModel.aggregate([
     // Only the signed-in person's own mailbox.
-    { $match: mailboxFilter() },
+    // Spam conversations are hidden (their mail is under Other mail).
+    { $match: { ...mailboxFilter(), closedReason: { $ne: 'spam' } } },
     { $addFields: { email: emailKey, last: { $arrayElemAt: ['$messages', -1] } } },
     {
       $addFields: {

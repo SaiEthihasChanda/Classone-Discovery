@@ -36,7 +36,9 @@ import { oauthClient } from './transports/gmailTransport.js';
 import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 import { clientForToken } from './mailboxService.js';
 import { isTeamEmail } from './teamMembers.js';
-import { inMailbox, mailboxAddress, mailboxFilter, mailboxKey, sharedMailbox, type MailboxRef } from './mailboxContext.js';
+import { classifyMail, isBounce, type MailCategory } from './mailClassifier.js';
+import { ContactModel } from '../../models/contact.model.js';
+import { inMailbox, mailboxAddress, mailboxFilter, mailboxKey, mailboxSince, sharedMailbox, type MailboxRef } from './mailboxContext.js';
 
 const MAX_ATTEMPTS = 5;
 const DRAFT_FIELDS = ['draftType', 'draftSubject', 'draftBody', 'draftModel', 'draftCreatedAt', 'draftIntent'];
@@ -55,6 +57,8 @@ export interface RawMail {
   automatic?: boolean;
   /** Newsletters, notifications, service mail: Gmail's Promotions/Updates/Social/Forums tabs or mailing-list headers. */
   bulk?: boolean;
+  /** Which kind of bulk mail: Promotions tab or list mail (promotion), Updates/Social/Forums (notification). */
+  bulkKind?: 'promotion' | 'notification';
   /** Gmail's UNREAD label. Undefined = treat as unread. */
   unread?: boolean;
   /** Sent mail: the (first) recipient. */
@@ -160,8 +164,13 @@ function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
   return {
     async listRecentIds() {
       // Primary tab only: service notifications, newsletters and promotions are not sales conversations.
-      const res = await gmail.users.messages.list({ userId: 'me', q: `in:inbox -from:me newer_than:2d ${INBOX_FILTER}`, maxResults: 50 });
-      return (res.data.messages ?? []).map((m) => m.id!).filter(Boolean);
+      // Primary first; the other tabs (promotions, updates…) are listed separately so a burst of
+      // newsletters can never push genuine mail off the page. They are kept as "Other mail".
+      const [primary, other] = await Promise.all([
+        gmail.users.messages.list({ userId: 'me', q: `in:inbox -from:me newer_than:2d ${INBOX_FILTER}`, maxResults: 50 }),
+        gmail.users.messages.list({ userId: 'me', q: `in:inbox -from:me newer_than:2d -(${INBOX_FILTER})`, maxResults: 50 }),
+      ]);
+      return [...(primary.data.messages ?? []), ...(other.data.messages ?? [])].map((m) => m.id!).filter(Boolean);
     },
     async listSentIds() {
       const res = await gmail.users.messages.list({ userId: 'me', q: 'in:sent newer_than:2d', maxResults: 50 });
@@ -170,7 +179,8 @@ function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
     async listIdsBetween(folder, after, before, cap) {
       const sec = (d: Date) => Math.floor(d.getTime() / 1000);
       const range = `after:${sec(after)}${before ? ` before:${sec(before)}` : ''}`;
-      const q = folder === 'inbox' ? `in:inbox -from:me ${INBOX_FILTER} ${range}` : `in:sent ${range}`;
+      // Every tab: promotions and notifications are kept too, sorted as "Other mail".
+      const q = folder === 'inbox' ? `in:inbox -from:me ${range}` : `in:sent ${range}`;
       const ids: string[] = [];
       let pageToken: string | undefined;
       do {
@@ -208,21 +218,22 @@ function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
         internal: headers.has('x-classone-notice'),
         fromApp: headers.has('x-classone-app'),
         automatic: /auto-(replied|generated)/i.test(headers.get('auto-submitted') ?? '') || /^(bulk|list|junk)$/i.test(headers.get('precedence') ?? ''),
-        bulk:
-          (msg.labelIds ?? []).some((l) => /^CATEGORY_(PROMOTIONS|UPDATES|SOCIAL|FORUMS)$/.test(l)) ||
-          headers.has('list-unsubscribe') ||
-          headers.has('list-id') ||
-          /^(bulk|list|junk)$/i.test(headers.get('precedence') ?? ''),
+        bulkKind: bulkKindOf(msg.labelIds ?? [], headers),
       };
     },
   };
 }
 
+/** Gmail's tab, else mailing-list headers: what kind of bulk mail this is, if it is any. */
+function bulkKindOf(labels: string[], headers: Map<string, string>): RawMail['bulkKind'] {
+  if (labels.includes('CATEGORY_PROMOTIONS')) return 'promotion';
+  if (labels.some((l) => /^CATEGORY_(UPDATES|SOCIAL|FORUMS)$/.test(l))) return 'notification';
+  if (headers.has('list-unsubscribe') || headers.has('list-id') || /^(bulk|list|junk)$/i.test(headers.get('precedence') ?? '')) return 'promotion';
+  return undefined;
+}
+
 // --- Processing ----------------------------------------------------------------------------------
 
-const BOUNCE = /^(mailer-daemon|postmaster)@/i;
-// "noreply", "payments-noreply", "do-not-reply", "notifications", "mailer"… anywhere in the local part.
-const NO_REPLY = /^[^@]*(no-?reply|do-?not-?reply|notification|mailer|bounce)[^@]*@/i;
 /** These make a stranger's mail worth a new lead (in To review), not just a contact. */
 const ENQUIRY = new Set(['product_enquiry', 'quote_request', 'support_request', 'meeting_request']);
 /** Messages that don't wait for an answer from us. */
@@ -336,16 +347,22 @@ async function recordTeamMail(mail: RawMail, direction: 'inbound' | 'outbound', 
 
 export async function processMail(mail: RawMail, opts: { history?: boolean; channel?: 'website' } = {}): Promise<void> {
   const ours = mail.from === mailboxAddress();
-  if (ours || mail.internal || NO_REPLY.test(mail.from) || BOUNCE.test(mail.from) || mail.bulk) {
-    if (BOUNCE.test(mail.from) && mail.gmailThreadId) {
+  if (ours || mail.internal) {
+    await InboundEmailModel.updateOne(
+      { gmailId: mail.gmailId },
+      { $set: { ...mailFields(mail), direction: 'inbound', status: 'ignored', action: ours ? 'Sent by us' : 'Team notification' } },
+      { upsert: true },
+    );
+    return;
+  }
+  // Promotions, notifications and spam are kept as "Other mail" (readable in Conversations), never a conversation.
+  const sorted = opts.channel === 'website' ? { category: 'genuine' as const, reason: '' } : await classifyMail({ from: mail.from, bulkKind: mail.bulkKind ?? (mail.bulk ? 'promotion' : undefined) });
+  if (sorted.category !== 'genuine') {
+    if (isBounce(mail.from) && mail.gmailThreadId) {
       // Our mail bounced: close that conversation, the address is bad.
       await EmailThreadModel.updateOne({ providerThreadId: mail.gmailThreadId, ...mailboxFilter() }, { $set: { status: 'closed', closedReason: 'bounced' } });
     }
-    await InboundEmailModel.updateOne(
-      { gmailId: mail.gmailId },
-      { $set: { ...mailFields(mail), direction: 'inbound', status: 'ignored', action: ours ? 'Sent by us' : mail.internal ? 'Team notification' : BOUNCE.test(mail.from) ? 'Delivery failure — thread closed as bounced' : mail.bulk ? 'Newsletter / notification' : 'Automated sender' } },
-      { upsert: true },
-    );
+    await recordOther(mail, sorted.category, isBounce(mail.from) ? 'Delivery failure — thread closed as bounced' : sorted.reason);
     return;
   }
 
@@ -361,7 +378,8 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
     if (!thread) matchedBy = lead ? 'email' : 'contact';
   }
 
-  if (opts.history) return importOldMail(mail, thread, lead, matchedBy);
+  // Mail from before this mailbox was linked is history: imported as read, never drafted for.
+  if (opts.history || isBeforeLinking(mail)) return importOldMail(mail, thread, lead, matchedBy);
 
   // 2. What it says (also gives the contact details read from the signature).
   const catalog = await repositories.products.findActive();
@@ -383,6 +401,7 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
     ...(triage.intent === 'unsubscribe' ? { doNotContact: true } : {}),
   });
 
+  if (!lead) await noteProspect(mail.from, mail.receivedAt);
   const freshThread = !thread;
   if (!thread) thread = await newThread(mail.from, name, lead, mail, 'replied');
   else if (lead && !thread.leadId) await repositories.threads.updateById(thread.id, { leadId: lead.id });
@@ -481,6 +500,7 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
 async function importOldMail(mail: RawMail, thread: EmailThread | null, lead: Lead | null, matchedBy: string): Promise<void> {
   const name = lead?.person.name ?? mail.fromName;
   await touchContact(mail.from, { name, leadId: lead?.id, lastMessageAt: mail.receivedAt });
+  if (!lead) await noteProspect(mail.from, mail.receivedAt);
   const t = thread ?? (await newThread(mail.from, name, lead, mail, 'replied'));
   await repositories.threads.appendMessage(t.id, {
     messageId: mail.gmailId,
@@ -521,7 +541,9 @@ export async function processSentMail(mail: RawMail, opts: { history?: boolean }
 
   let thread = await findThread(mail.gmailThreadId, to);
   const lead = thread?.leadId ? await repositories.leads.findById(thread.leadId) : await findLeadByEmail(to);
-  if (!thread) thread = await newThread(to, mail.toName, lead, mail, opts.history ? 'replied' : 'open');
+  const history = opts.history || isBeforeLinking(mail);
+  if (!thread) thread = await newThread(to, mail.toName, lead, mail, history ? 'replied' : 'open');
+  if (!lead) await noteProspect(to, mail.receivedAt);
 
   await repositories.threads.appendMessage(thread.id, {
     messageId: mail.gmailId,
@@ -535,7 +557,7 @@ export async function processSentMail(mail: RawMail, opts: { history?: boolean }
     sentBy: 'gmail',
     attachments: mail.attachments?.length ? mail.attachments : undefined,
   });
-  if (opts.history) {
+  if (history) {
     // An old message of ours: on the record, but it changes nothing about where the conversation stands now.
     await touchContact(to, { name: lead?.person.name ?? mail.toName, leadId: lead?.id, lastMessageAt: mail.receivedAt });
     return void (await record({ status: 'processed', leadId: lead?.id, threadId: thread.id, matchedBy: 'sent', action: 'Imported from history' }));
@@ -553,6 +575,35 @@ export async function processSentMail(mail: RawMail, opts: { history?: boolean }
   );
   await touchContact(to, { name: lead?.person.name ?? mail.toName, leadId: lead?.id, lastMessageAt: mail.receivedAt });
   await record({ status: 'processed', leadId: lead?.id, threadId: thread.id, matchedBy: 'sent', action: 'Sent from Gmail — added to the conversation' });
+}
+
+/** Promotions, notifications, spam: kept with their text for the "Other mail" list, nothing else done. */
+async function recordOther(mail: RawMail, category: MailCategory, reason: string): Promise<void> {
+  await InboundEmailModel.updateOne(
+    { gmailId: mail.gmailId },
+    { $set: { ...mailFields(mail), direction: 'inbound', status: 'ignored', category, action: reason }, $unset: { error: '' } },
+    { upsert: true },
+  );
+}
+
+/** True for mail written before this mailbox was linked to the app (the shared mailbox has no such date). */
+function isBeforeLinking(mail: RawMail): boolean {
+  const since = mailboxSince();
+  return Boolean(since && mail.receivedAt < since);
+}
+
+/**
+ * Someone genuine the mailbox has exchanged mail with who is not in the CRM: listed in Prospects
+ * ("From your mail") for the team to add or dismiss. A decision already made is never undone here.
+ */
+async function noteProspect(email: string, at: Date): Promise<void> {
+  const key = email.trim().toLowerCase();
+  if (!key.includes('@') || (await isTeamEmail(key))) return;
+  await touchContact(key);
+  await ContactModel.updateOne(
+    { email: key, 'prospect.status': { $nin: ['added', 'dismissed'] } },
+    { $set: { 'prospect.status': 'candidate' }, $min: { 'prospect.firstSeenAt': at }, $max: { 'prospect.lastSeenAt': at }, $inc: { 'prospect.messages': 1 } },
+  );
 }
 
 function mailFields(mail: RawMail) {
@@ -590,7 +641,8 @@ async function handleIds(source: InboxSource, incoming: string[], sent: string[]
   const known = new Set(
     ((await InboundEmailModel.find({ gmailId: { $in: all } }, { gmailId: 1 }).lean()) as Array<{ gmailId: string }>).map((d) => d.gmailId),
   );
-  const retry = opts.retry ? ((await InboundEmailModel.find({ status: 'failed', attempts: { $lt: MAX_ATTEMPTS }, gmailId: { $not: /^enquiry:/ } }, { gmailId: 1 }).lean()) as Array<{ gmailId: string }>).map((d) => d.gmailId) : [];
+  // Capped, so a burst of failures never turns every poll into hundreds of fetches.
+  const retry = opts.retry ? ((await InboundEmailModel.find({ ...mailboxFilter(), status: 'failed', attempts: { $lt: MAX_ATTEMPTS }, gmailId: { $not: /^enquiry:/ } }, { gmailId: 1 }).limit(RETRY_PER_POLL).lean()) as Array<{ gmailId: string }>).map((d) => d.gmailId) : [];
   const sentSet = new Set(sent);
   // Oldest first, so a conversation's mails are handled in the order they were written.
   const todo = [...new Set([...all.filter((id) => !known.has(id)), ...retry])];
@@ -609,11 +661,13 @@ async function handleIds(source: InboxSource, incoming: string[], sent: string[]
   };
   for (const id of todo) {
     try {
-      const mail = await source.get(id);
+      const mail = await fetchPolitely(source, id);
       if (mail) mails.push(mail);
     } catch (error) {
       await fail(id, error);
     }
+    // A whole mailbox's history is thousands of fetches: spread them out under Gmail's per-user rate limit.
+    if (opts.history) await sleep(HISTORY_FETCH_GAP_MS);
   }
   mails.sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime());
   for (const mail of mails) {
@@ -628,9 +682,26 @@ async function handleIds(source: InboxSource, incoming: string[], sent: string[]
   return { processed, failed };
 }
 
+const RETRY_PER_POLL = 25;
+const HISTORY_FETCH_GAP_MS = 120;
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+export const isQuotaError = (error: unknown): boolean => /quota exceeded|rate ?limit|too many requests|429/i.test(error instanceof Error ? error.message : String(error));
+
+/** Gmail's rate limit is not the mail's fault: wait and try the same mail again (up to ~5 minutes). */
+async function fetchPolitely(source: InboxSource, id: string): Promise<RawMail | null> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await source.get(id);
+    } catch (error) {
+      if (!isQuotaError(error) || attempt >= 6) throw error;
+      await sleep(Math.min(attempt * 20_000, 90_000));
+    }
+  }
+}
+
 let activeSource: InboxSource | null = null;
 /** Each connected person's mailbox being read, by mailbox key (the shared one included). */
-const boxes = new Map<string, { ref: MailboxRef; source: InboxSource; token?: string; caughtUp: boolean }>();
+const boxes = new Map<string, { ref: MailboxRef; source: InboxSource; token?: string; caughtUp: boolean; historyChecked?: boolean }>();
 
 /** Marks messages read in the mailbox too, when the poller is running with a source that can. Best effort. */
 export async function markReadInMailbox(ids: string[]): Promise<void> {
@@ -701,10 +772,17 @@ export interface HistoryImport {
 }
 const IMPORT_KEY = 'inboxHistoryImport';
 const IMPORT_CAP = 5000;
+/** A linked mailbox's whole history: at most this many mails per folder (newest first). */
+const FULL_HISTORY_CAP = 20_000;
 const IMPORT_CHUNK = 40;
+/** Gmail opened to the public in 2004: "everything" starts there. */
+const GMAIL_EPOCH = new Date('2004-04-01T00:00:00Z');
 
-export async function historyImportStatus(): Promise<HistoryImport | null> {
-  return (await getState<HistoryImport>(IMPORT_KEY)) ?? null;
+/** The shared mailbox keeps the original key; each person's mailbox has its own. */
+const importKey = (key: string) => (key === sharedMailbox() ? IMPORT_KEY : `${IMPORT_KEY}:${key}`);
+
+export async function historyImportStatus(key = sharedMailbox()): Promise<HistoryImport | null> {
+  return (await getState<HistoryImport>(importKey(key))) ?? null;
 }
 
 /**
@@ -712,16 +790,25 @@ export async function historyImportStatus(): Promise<HistoryImport | null> {
  * drafted or scheduled. Runs in the background in small steps between polls; progress is kept in system
  * state for the Admin page.
  */
-export async function startHistoryImport(from: Date, to: Date, source: InboxSource | null = activeSource): Promise<HistoryImport> {
+export async function startHistoryImport(
+  from: Date,
+  to: Date,
+  source: InboxSource | null = activeSource,
+  ref: MailboxRef = { key: sharedMailbox(), address: sharedMailbox() },
+  opts: { cap?: number; resume?: boolean } = {},
+): Promise<HistoryImport> {
   if (!source?.listIdsBetween) throw new ApiError(409, 'The mailbox is not being read right now — check the Gmail connection.');
-  const current = await historyImportStatus();
-  if (current?.status === 'running') throw new ApiError(409, 'An import is already running.');
+  const IMPORT_KEY = importKey(ref.key);
+  const cap = opts.cap ?? IMPORT_CAP;
+  const current = await historyImportStatus(ref.key);
+  if (current?.status === 'running' && !opts.resume) throw new ApiError(409, 'An import is already running.');
   const state: HistoryImport = { status: 'running', from: from.toISOString(), to: to.toISOString(), found: 0, handled: 0, failed: 0, startedAt: new Date().toISOString() };
   await setState(IMPORT_KEY, state);
-  const run = async () => {
+  // Everything runs as that mailbox, so its mail lands on its own conversations.
+  const run = () => inMailbox(ref, async () => {
     try {
-      const inbox = await source.listIdsBetween!('inbox', from, to, IMPORT_CAP);
-      const sent = await source.listIdsBetween!('sent', from, to, IMPORT_CAP);
+      const inbox = await source.listIdsBetween!('inbox', from, to, cap);
+      const sent = await source.listIdsBetween!('sent', from, to, cap);
       state.found = inbox.length + sent.length;
       await setState(IMPORT_KEY, { ...state });
       const sentSet = new Set(sent);
@@ -740,10 +827,24 @@ export async function startHistoryImport(from: Date, to: Date, source: InboxSour
     }
     state.finishedAt = new Date().toISOString();
     await setState(IMPORT_KEY, { ...state });
-    console.log(`[inbox] history import ${state.status}: ${state.handled} of ${state.found} handled${state.failed ? `, ${state.failed} failed` : ''}`);
-  };
+    console.log(`[inbox] ${ref.key}: history import ${state.status}: ${state.handled} of ${state.found} handled${state.failed ? `, ${state.failed} failed` : ''}`);
+  });
   void run();
   return state;
+}
+
+/**
+ * A newly linked mailbox brings its whole history in (no AI, nothing drafted), once. An import cut off by a
+ * restart is picked up again — mail already imported is skipped, so that costs only the listing.
+ */
+async function ensureFullHistory(key: string): Promise<void> {
+  const box = boxes.get(key);
+  if (!box || box.historyChecked || key === sharedMailbox() || !box.ref.since) return;
+  box.historyChecked = true;
+  const s = await historyImportStatus(key);
+  if (s && s.status !== 'running') return;
+  console.log(`[inbox] ${key}: ${s ? 'resuming' : 'starting'} the full history import`);
+  await startHistoryImport(GMAIL_EPOCH, new Date(), box.source, box.ref, { cap: FULL_HISTORY_CAP, resume: true });
 }
 /** How inbox reading is doing — for the dashboard's alerts. */
 const inboxHealth: { running: boolean; lastOkAt?: Date; lastError?: string; stoppedReason?: string } = { running: false };
@@ -761,7 +862,7 @@ async function syncBoxes(): Promise<void> {
     const have = boxes.get(a.email);
     if (have && have.token === a.refreshToken) continue;
     boxes.set(a.email, {
-      ref: { key: a.email, address: a.gmailAddress },
+      ref: { key: a.email, address: a.gmailAddress, since: a.connectedAt ? new Date(a.connectedAt) : undefined },
       source: gmailInboxSource(clientForToken(a.refreshToken), `${a.email}:`),
       token: a.refreshToken,
       caughtUp: false,
@@ -780,6 +881,7 @@ async function pollBox(key: string): Promise<void> {
         await catchUp(box.source);
       }
       const r = await pollInbox(box.source);
+      if (!box.historyChecked) void ensureFullHistory(key).catch((e) => console.error(`[inbox] ${key}: history import could not start:`, e instanceof Error ? e.message : e));
       if (key !== sharedMailbox()) await MailboxAccountModel.updateOne({ email: key }, { $set: { lastOkAt: new Date() }, $unset: { lastError: '' } });
       if (r.processed || r.failed) console.log(`[inbox] ${key}: ${r.processed} mail(s) handled${r.failed ? `, ${r.failed} failed (will retry)` : ''}`);
     } catch (error) {

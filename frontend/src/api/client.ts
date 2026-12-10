@@ -5,7 +5,7 @@
  * feature gets consistent error messages instead of each fetch call inventing
  * its own handling.
  */
-import type { Conference, ConferenceCapture, InterestDetails, RequestAction, RequestStatus, Trip, VisitPool, VisitRequest, VisitSettings, CampaignResults,  EventInput, FieldPerson,  ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport,
+import type { Conference, ConferenceCapture, InterestDetails, RequestAction, RequestStatus, Trip, VisitPool, VisitRequest, VisitSettings, CampaignResults,  EventInput, FieldPerson,  ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport, OtherMail, OtherMailCategory, MailProspect,
   AudiencePreview,
   Campaign,
   CampaignAudience,
@@ -482,6 +482,16 @@ export const api = {
     }>('/conversations/queue'),
   conversationSummary: () => request<{ unreadPeople: number; drafts: number; needsReply: number }>('/conversations/summary'),
   person: (email: string) => request<PersonDetail>(`/conversations/people/${encodeURIComponent(email)}`),
+  otherMail: (opts: { category?: OtherMailCategory; q?: string; before?: string } = {}) => {
+    const p = new URLSearchParams(Object.entries(opts).filter(([, v]) => v) as Array<[string, string]>);
+    return request<{ items: OtherMail[]; counts: Partial<Record<OtherMailCategory, number>> }>(`/conversations/other-mail${p.size ? `?${p}` : ''}`);
+  },
+  markSender: (email: string, verdict: 'spam' | 'genuine', scope: 'sender' | 'domain') =>
+    request<{ pattern: string }>(`/conversations/senders/${encodeURIComponent(email)}/${verdict}`, { method: 'POST', body: JSON.stringify({ scope }) }),
+  myMailboxImport: () => request<{ import: MailboxImport | null }>('/conversations/mailbox-import'),
+  mailProspects: (q = '') => request<{ items: MailProspect[]; total: number }>(`/conversations/prospects${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+  decideMailProspect: (email: string, action: 'add' | 'dismiss') =>
+    request<{ leadId?: string }>(`/conversations/prospects/${encodeURIComponent(email)}`, { method: 'POST', body: JSON.stringify({ action }) }),
   personToLead: (email: string) => request<{ leadId: string }>(`/conversations/people/${encodeURIComponent(email)}/to-lead`, { method: 'POST' }),
   setDoNotContact: (email: string, value: boolean) =>
     request<{ ok: true }>(`/conversations/people/${encodeURIComponent(email)}/do-not-contact`, { method: 'PUT', body: JSON.stringify({ value }) }),

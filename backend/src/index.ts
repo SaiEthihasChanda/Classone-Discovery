@@ -40,6 +40,7 @@ async function main(): Promise<void> {
   startScheduler();
   // Reads the sales inbox for replies and enquiries (Gmail only). Off with INBOX_POLL_SECONDS=0.
   startInboxPoller();
+  void import('./services/email/otherMail.js').then((m) => m.backfillOtherMail()).catch((e) => console.error('[inbox] other-mail backfill failed:', e instanceof Error ? e.message : e));
   // Sends running campaigns one email at a time, at their pace, within CAMPAIGN_DAILY_CAP.
   startCampaignSender();
   // Overdue-reply digest to the team, and holding replies for people set to auto-reply.

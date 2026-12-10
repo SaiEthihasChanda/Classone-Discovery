@@ -294,7 +294,7 @@ export interface EmailThread {
   leadEmailSnapshot: string;
   subjectLine: string;
   status: 'draft' | 'open' | 'replied' | 'closed';
-  closedReason?: 'replied' | 'max_attempts_reached' | 'manual' | 'bounced';
+  closedReason?: 'replied' | 'max_attempts_reached' | 'manual' | 'bounced' | 'spam';
   provider: 'ethereal' | 'gmail';
   messages: {
     messageId: string;
@@ -654,6 +654,31 @@ export interface MailboxImport {
   startedAt: string;
   finishedAt?: string;
   error?: string;
+}
+
+export type OtherMailCategory = 'promotion' | 'notification' | 'spam';
+
+/** A mail sorted out of the conversations: promotion, service notification or spam. */
+export interface OtherMail {
+  id: string;
+  from: string;
+  fromName?: string;
+  subject: string;
+  bodyText: string;
+  receivedAt: string;
+  category: OtherMailCategory;
+  reason?: string;
+}
+
+/** Someone from the mailboxes who is not in the CRM yet (Prospects → From your mail). */
+export interface MailProspect {
+  email: string;
+  name?: string;
+  institution?: string;
+  title?: string;
+  firstSeenAt?: string;
+  lastSeenAt?: string;
+  messages?: number;
 }
 
 /** Re-engagement check-ins (drafts for people who went quiet). */

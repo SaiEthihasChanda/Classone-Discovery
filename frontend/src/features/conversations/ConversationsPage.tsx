@@ -19,7 +19,7 @@ import { useAuth } from '../../auth/AuthProvider';
 import { ErrorBanner, Loading, ScorePill, StatusBadge, relativeTime, shortInstitute } from '../../components/common';
 import { Icon, Modal, Segmented } from '../../components/ui';
 import { AnimatePresence, cardMotion, motion } from '../../components/motion';
-import type { CheckInSettings, EmailThread, Person, PersonDetail } from '../../types';
+import type { CheckInSettings, EmailThread, MailboxImport, OtherMail, OtherMailCategory, Person, PersonDetail } from '../../types';
 
 type QueueItem = Awaited<ReturnType<typeof api.needsYou>>['items'][number];
 
@@ -393,12 +393,13 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
 // --- Everyone: person cards -------------------------------------------------------------------------
 
 function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => void }) {
-  const [filter, setFilter] = useState<'all' | 'leads' | 'new'>('all');
+  const [filter, setFilter] = useState<'all' | 'leads' | 'new' | 'other'>('all');
   const [q, setQ] = useState('');
   const [people, setPeople] = useState<Person[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (filter === 'other') return;
     let alive = true;
     const t = setTimeout(
       () =>
@@ -419,17 +420,19 @@ function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => v
       <div className="everyone-head">
         <h2>Everyone</h2>
         <div className="row" style={{ gap: 6 }}>
-          {(['all', 'leads', 'new'] as const).map((f) => (
-            <button key={f} className={`chip${filter === f ? ' active' : ''}`} onClick={() => setFilter(f)}>
-              {f === 'all' ? 'All' : f === 'leads' ? 'Leads' : 'Not in CRM'}
+          {(['all', 'leads', 'new', 'other'] as const).map((f) => (
+            <button key={f} className={`chip${filter === f ? ' active' : ''}`} onClick={() => setFilter(f)} title={f === 'other' ? 'Promotions, service notifications and spam — kept out of the conversations' : undefined}>
+              {f === 'all' ? 'All' : f === 'leads' ? 'Leads' : f === 'new' ? 'Not in CRM' : 'Other mail'}
             </button>
           ))}
         </div>
         <div className="conv-search" style={{ margin: 0, flex: '0 1 280px' }}>
           <Icon name="search" size={16} />
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search people, emails, institutes" />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={filter === 'other' ? 'Search senders and subjects' : 'Search people, emails, institutes'} />
         </div>
       </div>
+      <HistoryImportNote tick={tick} />
+      {filter === 'other' ? <OtherMailList q={q} tick={tick} /> : <>
       {error && <ErrorBanner message={error} />}
       {!people && !error && <Loading />}
       {people?.length === 0 && <p className="muted">{q || filter !== 'all' ? 'Nobody matches.' : 'No mail yet.'}</p>}
@@ -469,7 +472,163 @@ function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => v
           ))}
         </AnimatePresence>
       </div>
+      </>}
     </section>
+  );
+}
+
+/** Progress of this person's mailbox history import (it starts by itself when they link Gmail). */
+function HistoryImportNote({ tick }: { tick: number }) {
+  const [state, setState] = useState<MailboxImport | null>(null);
+  useEffect(() => {
+    api.myMailboxImport().then((r) => setState(r.import)).catch(() => {});
+  }, [tick]);
+  if (!state || state.status === 'done') return null;
+  if (state.status === 'failed') return <p className="muted small">Mail history import stopped: {state.error ?? 'unknown error'}</p>;
+  return (
+    <p className="muted small" style={{ margin: '0 0 12px' }}>
+      Bringing in your mail history (no AI, nothing is drafted or sent): {state.handled.toLocaleString()} of {state.found ? state.found.toLocaleString() : '…'} mails.
+    </p>
+  );
+}
+
+const CATEGORY_LABEL: Record<OtherMailCategory, string> = { promotion: 'Promotion', notification: 'Notification', spam: 'Spam' };
+
+/** Promotions, notifications and spam: readable, never a conversation. "Not spam" teaches the sorter. */
+function OtherMailList({ q, tick }: { q: string; tick: number }) {
+  const { can } = useAuth();
+  const [category, setCategory] = useState<OtherMailCategory | ''>('');
+  const [items, setItems] = useState<OtherMail[] | null>(null);
+  const [counts, setCounts] = useState<Partial<Record<OtherMailCategory, number>>>({});
+  const [more, setMore] = useState(false);
+  const [open, setOpen] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [reload, setReload] = useState(0);
+
+  useEffect(() => {
+    let alive = true;
+    const t = setTimeout(() => {
+      api
+        .otherMail({ category: category || undefined, q })
+        .then((r) => alive && (setItems(r.items), setCounts(r.counts), setMore(r.items.length === 50), setError(null)))
+        .catch((e) => alive && setError(e instanceof Error ? e.message : 'Could not load'));
+    }, q ? 250 : 0);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
+  }, [category, q, tick, reload]);
+
+  const loadMore = async () => {
+    const last = items?.at(-1);
+    if (!last) return;
+    const r = await api.otherMail({ category: category || undefined, q, before: last.receivedAt });
+    setItems((cur) => [...(cur ?? []), ...r.items]);
+    setMore(r.items.length === 50);
+  };
+
+  const notSpam = async (m: OtherMail, scope: 'sender' | 'domain') => {
+    setBusy(true);
+    try {
+      await api.markSender(m.from, 'genuine', scope);
+      setReload((n) => n + 1);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const total = (counts.promotion ?? 0) + (counts.notification ?? 0) + (counts.spam ?? 0);
+  return (
+    <div className="other-mail">
+      <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
+        <button className={`chip${category === '' ? ' active' : ''}`} onClick={() => setCategory('')}>Everything · {total}</button>
+        {(['promotion', 'notification', 'spam'] as const).map((c) => (
+          <button key={c} className={`chip${category === c ? ' active' : ''}`} onClick={() => setCategory(c)}>
+            {CATEGORY_LABEL[c]}s · {counts[c] ?? 0}
+          </button>
+        ))}
+      </div>
+      {error && <ErrorBanner message={error} />}
+      {!items && !error && <Loading />}
+      {items?.length === 0 && <p className="muted">{q ? 'Nothing matches.' : 'No other mail.'}</p>}
+      <ul className="other-mail-list">
+        {items?.map((m) => (
+          <li key={m.id} className={`other-mail-row${open === m.id ? ' open' : ''}`}>
+            <button className="other-mail-head" onClick={() => setOpen(open === m.id ? null : m.id)}>
+              <span className={`other-cat other-cat-${m.category}`}>{CATEGORY_LABEL[m.category]}</span>
+              <span className="other-from">{m.fromName || m.from}</span>
+              <span className="other-subject">{m.subject || '(no subject)'}</span>
+              <span className="muted small other-when">{relativeTime(m.receivedAt)}</span>
+            </button>
+            {open === m.id && (
+              <div className="other-mail-body">
+                <div className="muted small">
+                  {m.from}
+                  {m.reason ? ` · ${m.reason}` : ''}
+                </div>
+                <pre className="other-mail-text">{m.bodyText || '(empty)'}</pre>
+                {can('sales') && (
+                  <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                    <span className="muted small">A real person?</span>
+                    <button className="btn btn-sm" disabled={busy} onClick={() => void notSpam(m, 'sender')}>
+                      Not spam — this sender
+                    </button>
+                    <button className="btn btn-sm" disabled={busy} onClick={() => void notSpam(m, 'domain')}>
+                      Everyone at @{m.from.split('@')[1]}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </li>
+        ))}
+      </ul>
+      {more && (
+        <button className="btn btn-sm" style={{ marginTop: 10 }} onClick={() => void loadMore()}>
+          Load older
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** "Mark as spam": closes their conversations, files their mail under Other mail, and remembers it. */
+function SpamButton({ email, onDone }: { email: string; onDone: () => void }) {
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const mark = async (scope: 'sender' | 'domain') => {
+    setBusy(true);
+    try {
+      await api.markSender(email, 'spam', scope);
+      onDone();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Could not save');
+      setBusy(false);
+    }
+  };
+  if (!asking)
+    return (
+      <button className="btn btn-sm" onClick={() => setAsking(true)} title="Promotional or spam: move to Other mail, and sort their future mail there too">
+        Mark as spam
+      </button>
+    );
+  return (
+    <span className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+      <button className="btn btn-sm btn-danger" disabled={busy} onClick={() => void mark('sender')}>
+        Spam: this sender
+      </button>
+      <button className="btn btn-sm btn-danger" disabled={busy} onClick={() => void mark('domain')}>
+        Everyone at @{email.split('@')[1]}
+      </button>
+      <button className="btn btn-sm" disabled={busy} onClick={() => setAsking(false)}>
+        Cancel
+      </button>
+      {error && <span className="composer-error">{error}</span>}
+    </span>
   );
 }
 
@@ -596,6 +755,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
                 <input type="checkbox" checked={p.doNotContact} disabled={busy} onChange={(e) => void act(() => api.setDoNotContact(p.email, e.target.checked))} />
                 Do not contact
               </label>
+              {!data.lead && <SpamButton email={p.email} onDone={() => (onChanged(), onBack())} />}
               <label className="switch-row" title="Default follows the Auto/Manual switch on the Conversations page.">
                 Follow-ups
                 <select value={p.followUpMode ?? ''} disabled={busy || p.doNotContact} onChange={(e) => void act(() => api.setPersonFollowUpMode(p.email, (e.target.value || null) as 'auto' | 'manual' | null))}>

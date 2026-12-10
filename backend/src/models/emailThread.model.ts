@@ -62,7 +62,7 @@ const emailThreadSchema = new Schema(
     },
     closedReason: {
       type: String,
-      enum: ['replied', 'max_attempts_reached', 'manual', 'bounced'],
+      enum: ['replied', 'max_attempts_reached', 'manual', 'bounced', 'spam'],
     },
 
     /**

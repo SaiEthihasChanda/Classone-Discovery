@@ -400,6 +400,70 @@ export async function runInboxTests(check: Check): Promise<void> {
       assert.equal(await LeadModel.exists({ 'person.email': 'someone.old@example.org' }), null, 'no lead made without the AI');
       await EmailThreadModel.deleteMany({ contactEmail: 'someone.old@example.org' });
     });
+
+    await check('other mail: promotions and notifications are kept with their category; mark-as-spam is learned and closes the conversation; not-spam brings mail back', async () => {
+      const other = await import('../services/email/otherMail.js');
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const promo = mail('deals@shop.example', '[other] 50% off', { bulkKind: 'promotion' });
+      const note = mail('alerts@bank.example', '[other] Statement ready', { bulkKind: 'notification' });
+      const pest = mail('pest@spammy.example', '[other] Grow your business', { fromName: 'Pest', gmailThreadId: 'gt-pest' });
+      await pollInbox(source);
+      const rec = async (id: string) => (await InboundEmailModel.findOne({ gmailId: id }).lean()) as any;
+      assert.equal((await rec(promo.gmailId)).category, 'promotion');
+      assert.equal((await rec(note.gmailId)).category, 'notification');
+      assert.equal((await rec(pest.gmailId)).status, 'processed', 'looks genuine at first');
+
+      const r = await other.markSpam('pest@spammy.example', 'domain');
+      assert.equal(r.pattern, '@spammy.example');
+      assert.equal((await rec(pest.gmailId)).category, 'spam');
+      const t = (await EmailThreadModel.findOne({ contactEmail: 'pest@spammy.example' }).lean()) as any;
+      assert.equal(t.closedReason, 'spam');
+      const conv = await import('../services/email/conversationService.js');
+      assert.ok(!(await conv.listPeople('all')).some((p) => p.email === 'pest@spammy.example'), 'hidden from Conversations');
+      // Learned: the next mail from anyone at that domain goes straight to Other.
+      const again = mail('other@spammy.example', '[product_enquiry] Buy now');
+      await pollInbox(source);
+      assert.equal((await rec(again.gmailId)).category, 'spam');
+      const list = await other.listOtherMail();
+      assert.ok(list.items.some((i) => i.from === 'deals@shop.example') && (list.counts.spam ?? 0) >= 2);
+
+      // A genuine sender Gmail filed under Promotions: brought back as a conversation, no AI draft.
+      const g = await other.markGenuine('deals@shop.example', 'sender');
+      assert.equal(g.restored, 1);
+      const back = await rec(promo.gmailId);
+      assert.equal(back.status, 'processed');
+      assert.equal(back.category, undefined);
+      const bt = (await EmailThreadModel.findOne({ contactEmail: 'deals@shop.example' }).lean()) as any;
+      assert.equal(bt.draftBody, undefined, 'restored mail is history: nothing drafted');
+      const next = mail('deals@shop.example', '[other] Another one', { bulkKind: 'promotion' });
+      await pollInbox(source);
+      assert.equal((await rec(next.gmailId)).category, undefined, 'learned as genuine');
+    });
+
+    await check('a linked mailbox: mail from before linking is history (no AI draft); genuine strangers become prospect candidates', async () => {
+      const { inMailbox } = await import('../services/email/mailboxContext.js');
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const { ContactModel } = await import('../models/contact.model.js');
+      const other = await import('../services/email/otherMail.js');
+      const linked = new Date(Date.now() - 3_600_000);
+      const before = mail('early.bird@uni.example', '[meeting_request] Before you linked', { receivedAt: new Date(linked.getTime() - 3_600_000), gmailThreadId: 'gt-early' });
+      const after = mail('late.bird@uni.example', '[other] After you linked', { gmailThreadId: 'gt-late' });
+      await inMailbox({ key: 'linked@classone.test', address: 'linked@classone.test', since: linked }, () => pollInbox(source));
+      const tb = (await EmailThreadModel.findOne({ contactEmail: 'early.bird@uni.example' }).lean()) as any;
+      assert.equal(tb.draftBody, undefined, 'no AI draft for mail from before linking');
+      assert.equal(((await InboundEmailModel.findOne({ gmailId: before.gmailId }).lean()) as any).action, 'Imported from history (no AI)');
+      const ta = (await EmailThreadModel.findOne({ contactEmail: 'late.bird@uni.example' }).lean()) as any;
+      assert.ok(ta.draftBody, 'new mail after linking is drafted for');
+      assert.equal(((await ContactModel.findOne({ email: 'early.bird@uni.example' }).lean()) as any).prospect.status, 'candidate');
+      const prospects = await other.listMailProspects();
+      assert.ok(prospects.items.some((p) => p.email === 'early.bird@uni.example'));
+      const added = await other.decideMailProspect('early.bird@uni.example', 'add');
+      assert.ok(added.leadId);
+      assert.equal((await repositories.leads.findById(added.leadId!))!.status, 'pending_review');
+      assert.ok(!(await other.listMailProspects()).items.some((p) => p.email === 'early.bird@uni.example'), 'gone once added');
+      await other.decideMailProspect('late.bird@uni.example', 'dismiss');
+      assert.ok(!(await other.listMailProspects()).items.some((p) => p.email === 'late.bird@uni.example'));
+    });
   } finally {
     setTriageFn(null);
     setEmailTransport(null);

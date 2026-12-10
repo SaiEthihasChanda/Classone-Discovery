@@ -2776,3 +2776,21 @@ a.card:hover, button.card:hover { transform: translateY(-2px); box-shadow: 0 10p
   margin-bottom: 12px;
   flex-wrap: wrap;
 }
+
+/* Conversations → Other mail */
+.other-mail-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); overflow: hidden; }
+.other-mail-row + .other-mail-row { border-top: 1px solid var(--border); }
+.other-mail-head { display: grid; grid-template-columns: 104px minmax(120px, 220px) 1fr auto; gap: 12px; align-items: center; width: 100%; padding: 10px 14px; background: none; border: 0; text-align: left; cursor: pointer; color: var(--text); font: inherit; }
+.other-mail-head:hover { background: var(--surface-2); }
+.other-from { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.other-subject { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); }
+.other-when { white-space: nowrap; }
+.other-cat { justify-self: start; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--surface-alt); color: var(--text-muted); }
+.other-cat-spam { background: #fdecec; color: #9b1c1c; }
+.other-cat-promotion { background: var(--accent-soft); color: var(--accent); }
+.other-mail-body { padding: 4px 14px 14px; display: grid; gap: 10px; }
+.other-mail-text { margin: 0; max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word; font: inherit; font-size: 14px; background: var(--surface-2); border-radius: 8px; padding: 10px 12px; }
+@media (max-width: 760px) {
+  .other-mail-head { grid-template-columns: auto 1fr auto; }
+  .other-subject { grid-column: 1 / -1; }
+}

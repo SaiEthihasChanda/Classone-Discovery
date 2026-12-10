@@ -24,6 +24,16 @@ const contactSchema = new Schema(
     /** Override of the global follow-up mode for this person (unset = follow the global switch). */
     followUpMode: { type: String, enum: ['auto', 'manual'] },
     lastMessageAt: Date,
+    /**
+     * Someone genuine from the mailbox who is not in the CRM (services/email/inboxPoller.ts): listed in
+     * Prospects → "From your mail" until the team adds them to the CRM or dismisses them.
+     */
+    prospect: {
+      status: { type: String, enum: ['candidate', 'added', 'dismissed'], index: true },
+      firstSeenAt: Date,
+      lastSeenAt: Date,
+      messages: Number,
+    },
   },
   { collection: 'contacts', timestamps: true, versionKey: false },
 );

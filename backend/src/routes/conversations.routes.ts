@@ -92,6 +92,57 @@ conversationsRouter.put(
   }),
 );
 
+/** Other mail: promotions, notifications and spam, kept readable but out of the conversations. */
+conversationsRouter.get(
+  '/other-mail',
+  asyncHandler(async (req, res) => {
+    const q = z
+      .object({ category: z.enum(['promotion', 'notification', 'spam']).optional(), q: z.string().max(200).optional(), before: z.coerce.date().optional() })
+      .parse(req.query);
+    const { listOtherMail } = await import('../services/email/otherMail.js');
+    res.json(await listOtherMail(q));
+  }),
+);
+
+/** Teach the sorter: this sender (or their whole domain) is spam, or genuine after all. */
+conversationsRouter.post(
+  '/senders/:email/:verdict(spam|genuine)',
+  asyncHandler(async (req, res) => {
+    const body = z.object({ scope: z.enum(['sender', 'domain']).default('sender') }).parse(req.body ?? {});
+    const email = z.string().email().parse(req.params.email);
+    const { markSpam, markGenuine } = await import('../services/email/otherMail.js');
+    res.json(req.params.verdict === 'spam' ? await markSpam(email, body.scope, req.user?.email) : await markGenuine(email, body.scope, req.user?.email));
+  }),
+);
+
+/** The signed-in person's mailbox history import (started by itself when they link Gmail). */
+conversationsRouter.get(
+  '/mailbox-import',
+  asyncHandler(async (_req, res) => {
+    const { historyImportStatus } = await import('../services/email/inboxPoller.js');
+    const { mailboxKey } = await import('../services/email/mailboxContext.js');
+    res.json({ import: await historyImportStatus(mailboxKey()) });
+  }),
+);
+
+/** People from the mailboxes who are not in the CRM yet (Prospects → From your mail). */
+conversationsRouter.get(
+  '/prospects',
+  asyncHandler(async (req, res) => {
+    const { listMailProspects } = await import('../services/email/otherMail.js');
+    res.json(await listMailProspects(typeof req.query.q === 'string' ? req.query.q : ''));
+  }),
+);
+
+conversationsRouter.post(
+  '/prospects/:email',
+  asyncHandler(async (req, res) => {
+    const body = z.object({ action: z.enum(['add', 'dismiss']) }).parse(req.body ?? {});
+    const { decideMailProspect } = await import('../services/email/otherMail.js');
+    res.json(await decideMailProspect(req.params.email!, body.action));
+  }),
+);
+
 conversationsRouter.get(
   '/summary',
   asyncHandler(async (_req, res) => {

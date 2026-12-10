@@ -17,6 +17,8 @@ export interface MailboxRef {
   key: string;
   /** The Gmail address itself: mail from it is ours. */
   address: string;
+  /** When it was linked to the app: older mail is history (imported, never drafted for). Unset for the shared mailbox. */
+  since?: Date;
 }
 
 const als = new AsyncLocalStorage<MailboxRef>();
@@ -34,6 +36,9 @@ export function mailboxKey(): string {
 }
 
 /** The Gmail address of the mailbox being worked in (to tell our own mail from theirs). */
+/** When the mailbox being read was linked (see MailboxRef.since). */
+export const mailboxSince = (): Date | undefined => als.getStore()?.since;
+
 export const mailboxAddress = (): string => als.getStore()?.address ?? sharedMailbox();
 
 /** Mongo filter for conversations (or mail records) in a mailbox — the shared one also owns the older, unmarked ones. */
