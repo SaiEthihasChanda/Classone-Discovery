@@ -19,7 +19,9 @@ import { useAuth } from '../../auth/AuthProvider';
 import { ErrorBanner, Loading, ScorePill, StatusBadge, relativeTime, shortInstitute } from '../../components/common';
 import { Icon, Modal, Segmented } from '../../components/ui';
 import { AnimatePresence, cardMotion, motion } from '../../components/motion';
-import type { CheckInSettings, EmailThread, MailboxImport, OtherMail, OtherMailCategory, Person, PersonDetail, ReplyRecipients } from '../../types';
+import { saveFile } from '../../lib/saveFile';
+import { AddressField, allValid, DropZone, fileSize, MailExtras, useMailExtras } from './mailExtras';
+import type { CheckInSettings, EmailThread, MailboxImport, OtherMail, OtherMailCategory, Person, PersonDetail } from '../../types';
 
 type QueueItem = Awaited<ReturnType<typeof api.needsYou>>['items'][number];
 
@@ -262,7 +264,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
-  const [replyAll, setReplyAll] = useState(false);
+  const extras = useMailExtras();
   // A follow-up draft goes to the person the conversation is with; only answers have reply-all.
   const answering = editing || item.draft?.type === 'response';
 
@@ -305,6 +307,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
             {[item.person.title, item.person.institution && shortInstitute(item.person.institution)].filter(Boolean).join(' · ') || item.person.email}
             {!item.person.isLead && <span className="tag-new" style={{ marginLeft: 6 }}>Not in CRM</span>}
           </div>
+          <Others of={item} />
         </div>
         <div className="queue-status">
           {item.kind === 'reply' ? (
@@ -342,7 +345,9 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
 
       {editing ? (
         <div className="queue-edit">
-          <textarea value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(5, text.split('\n').length + 1))} autoFocus />
+          <DropZone x={extras}>
+            <textarea value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(5, text.split('\n').length + 1))} autoFocus />
+          </DropZone>
         </div>
       ) : item.draft ? (
         <div className="queue-draft">
@@ -353,16 +358,16 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
         <p className="muted small">No draft yet — write one, or let the AI suggest it.</p>
       )}
 
-      {can('sales') && answering && <ReplyTo reply={item.reply} all={replyAll} onAll={setReplyAll} />}
+      {can('sales') && (editing || item.draft) && <MailExtras x={extras} reply={answering ? item.reply : undefined} />}
 
       {can('sales') && (
         <footer className="queue-actions">
           {editing ? (
-            <button className="btn btn-primary" disabled={!text.trim() || busy !== null} onClick={() => void run('send', () => api.replyOnConversation(item.threadId, text, replyAll))}>
+            <button className="btn btn-primary" disabled={!text.trim() || busy !== null || extras.blocked} onClick={() => void run('send', () => api.replyOnConversation(item.threadId, text, extras.payload()))}>
               {busy === 'send' ? 'Sending…' : 'Send'}
             </button>
           ) : item.draft ? (
-            <button className="btn btn-primary" disabled={busy !== null} onClick={() => void run('send', () => api.sendWaitingDraft(item.threadId, replyAll))}>
+            <button className="btn btn-primary" disabled={busy !== null || extras.blocked} onClick={() => void run('send', () => api.sendWaitingDraft(item.threadId, extras.payload()))}>
               {busy === 'send' ? 'Sending…' : 'Send'}
             </button>
           ) : null}
@@ -392,6 +397,19 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
         </footer>
       )}
     </motion.article>
+  );
+}
+
+/** "with A, B +2": the other people on a mail. */
+function Others({ of }: { of: { others?: string[]; othersCount?: number } }) {
+  if (!of.others?.length) return null;
+  const shown = of.others.slice(0, 3);
+  const rest = (of.othersCount ?? 0) - shown.length;
+  return (
+    <div className="muted small with-others" title={of.others.join(', ')}>
+      <Icon name="prospects" size={13} /> with {shown.join(', ')}
+      {rest > 0 && <> +{rest}</>}
+    </div>
   );
 }
 
@@ -433,7 +451,7 @@ function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => v
         </div>
         <div className="conv-search" style={{ margin: 0, flex: '0 1 280px' }}>
           <Icon name="search" size={16} />
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={filter === 'other' ? 'Search senders and subjects' : 'Search people, emails, institutes'} />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={filter === 'other' ? 'Search senders and subjects' : 'Search people and mail'} />
         </div>
       </div>
       <HistoryImportNote tick={tick} />
@@ -452,6 +470,12 @@ function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => v
                   <div className="muted small person-inst">{p.institution ? shortInstitute(p.institution) : p.email}</div>
                 </div>
               </div>
+              {p.lastSubject && (
+                <div className="person-last">
+                  <div className="person-subject">{p.lastSubject}</div>
+                  <Others of={p} />
+                </div>
+              )}
               <div className="person-card-state">
                 {p.overdue > 0 ? (
                   <span className="qstatus late">Overdue · {waitedFor(p.waitingSince)}</span>
@@ -650,6 +674,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
   const [busy, setBusy] = useState(false);
   const [showOld, setShowOld] = useState(false);
   const [activeTopic, setActiveTopic] = useState<string | null>(null);
+  const [forwarding, setForwarding] = useState<{ thread: EmailThread; m: Message } | null>(null);
   // The banner stays pinned; its live height tells the topic list and jump targets where to sit below it.
   const [profileH, setProfileH] = useState(140);
   const profileRef = (el: HTMLElement | null) => {
@@ -712,6 +737,14 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
 
   return (
     <div className="person-page" style={{ ['--profile-h' as string]: `${profileH}px` }}>
+      {forwarding && (
+        <ComposeModal
+          to=""
+          forward={{ ...forwarding, from: forwarding.m.direction === 'outbound' ? 'me' : (forwarding.m.fromAddress ?? p.email) }}
+          onClose={() => setForwarding(null)}
+          onSent={() => (setForwarding(null), reload())}
+        />
+      )}
       {error && <ErrorBanner message={error} />}
       <header className="profile" ref={profileRef}>
         <button className="icon-btn profile-back" onClick={onBack} title="Back to Conversations">
@@ -791,7 +824,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
       </nav>
       <div className="timeline">
         {topics.active.map((t) => (
-          <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} />
+          <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onForward={(m) => setForwarding({ thread: t, m })} />
         ))}
         {topics.active.length === 0 && <p className="muted">No open conversations.</p>}
         {topics.closed.length > 0 && (
@@ -799,7 +832,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
             <button className="link-btn small" onClick={() => setShowOld(!showOld)}>
               {showOld ? 'Hide' : 'Show'} {topics.closed.length} closed conversation{topics.closed.length === 1 ? '' : 's'}
             </button>
-            {showOld && topics.closed.map((t) => <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} />)}
+            {showOld && topics.closed.map((t) => <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onForward={(m) => setForwarding({ thread: t, m })} />)}
           </div>
         )}
       </div>
@@ -808,7 +841,9 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
   );
 }
 
-function TopicSection({ thread: t, person, names, onChanged }: { thread: EmailThread; person: PersonDetail['person']; names: Record<string, string>; onChanged: () => void }) {
+type Message = EmailThread['messages'][number];
+
+function TopicSection({ thread: t, person, names, onChanged, onForward }: { thread: EmailThread; person: PersonDetail['person']; names: Record<string, string>; onChanged: () => void; onForward: (m: Message) => void }) {
   const { can } = useAuth();
   const waiting = isWaiting(t);
   const overdue = waiting && Date.now() - new Date(t.awaitingReplySince!).getTime() > 48 * 3_600_000;
@@ -818,7 +853,7 @@ function TopicSection({ thread: t, person, names, onChanged }: { thread: EmailTh
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [allShown, setAllShown] = useState(false);
-  const [replyAll, setReplyAll] = useState(false);
+  const extras = useMailExtras();
   const others = (t.participants ?? []).filter((e) => e !== person.email);
   // Long topics show their last few emails; the rest fold away.
   const msgs = allShown ? t.messages : t.messages.slice(-4);
@@ -830,6 +865,7 @@ function TopicSection({ thread: t, person, names, onChanged }: { thread: EmailTh
       await fn();
       setText('');
       setOpen(false);
+      extras.clear();
       onChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Something went wrong');
@@ -889,7 +925,7 @@ function TopicSection({ thread: t, person, names, onChanged }: { thread: EmailTh
       )}
       <ol className="tl">
         {msgs.map((m) => (
-          <TimelineItem key={m.messageId} m={m} name={m.fromAddress && m.fromAddress !== person.email ? (names[m.fromAddress] ?? (others.length ? m.fromAddress : person.name)) : person.name} />
+          <TimelineItem key={m.messageId} m={m} threadId={t.id} onForward={() => onForward(m)} name={m.fromAddress && m.fromAddress !== person.email ? (names[m.fromAddress] ?? (others.length ? m.fromAddress : person.name)) : person.name} />
         ))}
       </ol>
 
@@ -899,10 +935,10 @@ function TopicSection({ thread: t, person, names, onChanged }: { thread: EmailTh
         <div className="queue-draft" style={{ margin: '10px 0 0' }}>
           <div className="queue-draft-label">✦ AI draft {t.draftType === 'response' ? '— reply' : t.draftType?.startsWith('follow_up') ? '— follow-up' : t.draftType === 'check_in' ? '— check-in' : t.draftType === 'grant_note' ? '— new grant' : ''}</div>
           <div className="queue-draft-body">{t.draftBody}</div>
-          {can('sales') && t.draftType === 'response' && <ReplyTo reply={t.reply} all={replyAll} onAll={setReplyAll} />}
+          {can('sales') && <MailExtras x={extras} reply={t.draftType === 'response' ? t.reply : undefined} />}
           {can('sales') && (
             <div className="row" style={{ gap: 8, marginTop: 10 }}>
-              <button className="btn btn-sm btn-primary" disabled={busy !== null} onClick={() => void run('send', () => api.sendWaitingDraft(t.id, replyAll))}>
+              <button className="btn btn-sm btn-primary" disabled={busy !== null || extras.blocked} onClick={() => void run('send', () => api.sendWaitingDraft(t.id, extras.payload()))}>
                 {busy === 'send' ? 'Sending…' : 'Send'}
               </button>
               <button className="btn btn-sm" disabled={busy !== null} onClick={() => (setText(t.draftBody!), setOpen(true))}>
@@ -918,21 +954,23 @@ function TopicSection({ thread: t, person, names, onChanged }: { thread: EmailTh
 
       {error && <div className="composer-error" style={{ marginTop: 10 }}>{error}</div>}
 
-      {can('sales') && t.status !== 'closed' && (
+      {can('sales') && t.closedReason !== 'spam' && (
         <div className="topic-reply">
           {open ? (
             <>
-              <textarea value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(4, text.split('\n').length + 1))} placeholder={`Reply to ${firstName(t.reply?.name ?? person.name)} about this…`} autoFocus />
-              <ReplyTo reply={t.reply} all={replyAll} onAll={setReplyAll} />
+              <DropZone x={extras}>
+                <textarea value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(4, text.split('\n').length + 1))} placeholder={`Reply to ${firstName(t.reply?.name ?? person.name)} about this…`} autoFocus />
+              </DropZone>
+              <MailExtras x={extras} reply={t.reply} />
               <div className="row" style={{ gap: 8, marginTop: 8 }}>
-                <button className="btn btn-primary btn-sm" disabled={!text.trim() || busy !== null} onClick={() => void run('send', () => api.replyOnConversation(t.id, text, replyAll))}>
+                <button className="btn btn-primary btn-sm" disabled={!text.trim() || busy !== null || extras.blocked} onClick={() => void run('send', () => api.replyOnConversation(t.id, text, extras.payload()))}>
                   {busy === 'send' ? 'Sending…' : 'Send reply'}
                 </button>
                 <button className="btn btn-sm ai-btn" disabled={busy !== null} onClick={() => void suggest()}>
                   {busy === 'ai' ? 'Writing…' : '✦ Draft with AI'}
                 </button>
                 <span style={{ flex: 1 }} />
-                <button className="btn btn-sm btn-ghost" onClick={() => (setOpen(false), setText(''))}>
+                <button className="btn btn-sm btn-ghost" onClick={() => (setOpen(false), setText(''), extras.clear())}>
                   Cancel
                 </button>
               </div>
@@ -960,26 +998,23 @@ function TopicSection({ thread: t, person, names, onChanged }: { thread: EmailTh
   );
 }
 
-/** Who the reply goes to; on group mail, a switch to copy everyone else in. */
-function ReplyTo({ reply, all, onAll }: { reply?: ReplyRecipients; all: boolean; onAll: (v: boolean) => void }) {
-  if (!reply?.to) return null;
-  return (
-    <div className="reply-to small">
-      <span className="muted">
-        To <strong>{reply.name && reply.name !== reply.to ? `${reply.name} <${reply.to}>` : reply.to}</strong>
-      </span>
-      {reply.cc.length > 0 && (
-        <label className="switch-row">
-          <input type="checkbox" checked={all} onChange={(e) => onAll(e.target.checked)} />
-          Reply all: also {reply.cc.join(', ')}
-        </label>
-      )}
-    </div>
-  );
-}
-
-function TimelineItem({ m, name }: { m: EmailThread['messages'][number]; name: string }) {
+function TimelineItem({ m, name, threadId, onForward }: { m: Message; name: string; threadId: string; onForward: () => void }) {
+  const { can } = useAuth();
   const [open, setOpen] = useState(false);
+  const [getting, setGetting] = useState<number | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const download = async (index: number, filename: string) => {
+    setGetting(index);
+    setError(null);
+    try {
+      await saveFile(await api.attachment(threadId, m.messageId, index), filename.replace(/[\\/:*?"<>|]/g, '_'));
+    } catch (e) {
+      // Closing Android's share sheet is not a failure.
+      if (!/cancel/i.test(e instanceof Error ? e.message : '')) setError(e instanceof Error ? e.message : 'Could not download the file');
+    } finally {
+      setGetting(null);
+    }
+  };
   const ours = m.direction === 'outbound';
   const who = ours
     ? m.type === 'campaign'
@@ -1005,6 +1040,11 @@ function TimelineItem({ m, name }: { m: EmailThread['messages'][number]; name: s
           <strong>{who}</strong>
           {!ours && m.intent && m.intent !== 'other' && <span className="intent-pill">{INTENT_LABEL[m.intent]}</span>}
           <span className="muted small">{new Date(m.sentAt).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</span>
+          {can('sales') && (
+            <button className="link-btn small tl-forward" onClick={onForward}>
+              Forward
+            </button>
+          )}
         </div>
         {(m.to?.length ?? 0) + (m.cc?.length ?? 0) + (m.bcc?.length ?? 0) > 1 && (
           <div className="muted small tl-recipients">
@@ -1021,11 +1061,14 @@ function TimelineItem({ m, name }: { m: EmailThread['messages'][number]; name: s
         )}
         {m.attachments?.length ? (
           <div className="bubble-files">
-            {m.attachments.map((a) => (
-              <span key={a.filename} className="file-pill">📎 {a.filename}</span>
+            {m.attachments.map((a, i) => (
+              <button key={i} className="file-pill" disabled={getting !== null} onClick={() => void download(i, a.filename)} title="Download">
+                📎 {a.filename} <span className="muted">{getting === i ? 'downloading…' : fileSize(a.size)}</span>
+              </button>
             ))}
           </div>
         ) : null}
+        {error && <div className="composer-error" style={{ marginTop: 6 }}>{error}</div>}
       </div>
     </motion.li>
   );
@@ -1033,18 +1076,47 @@ function TimelineItem({ m, name }: { m: EmailThread['messages'][number]; name: s
 
 // --- New message ------------------------------------------------------------------------------------
 
-function ComposeModal({ to: initialTo, onClose, onSent }: { to: string; onClose: () => void; onSent: (email: string) => void }) {
-  const [to, setTo] = useState(initialTo);
-  const [subject, setSubject] = useState('');
-  const [body, setBody] = useState('');
+/** The mail being forwarded, as text under what the person writes. */
+function forwardedText({ m, from }: { m: Message; from: string }): string {
+  return [
+    '',
+    '',
+    '---------- Forwarded message ----------',
+    ...(from === 'me' ? [] : [`From: ${from}`]),
+    `Date: ${new Date(m.sentAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}`,
+    `Subject: ${m.subject}`,
+    ...(m.to?.length ? [`To: ${m.to.join(', ')}`] : []),
+    ...(m.cc?.length ? [`Cc: ${m.cc.join(', ')}`] : []),
+    '',
+    m.bodyText,
+  ].join('\n');
+}
+
+function ComposeModal({ to: initialTo, forward, onClose, onSent }: { to: string; forward?: { thread: EmailThread; m: Message; from: string }; onClose: () => void; onSent: (email: string) => void }) {
+  const [to, setTo] = useState<string[]>(initialTo ? [initialTo] : []);
+  const [subject, setSubject] = useState(forward ? `Fwd: ${forward.m.subject.replace(/^((re|fwd?):\s*)+/i, '')}` : '');
+  const [body, setBody] = useState(forward ? forwardedText(forward) : '');
+  // The forwarded mail's files that go along.
+  const [keep, setKeep] = useState<number[]>(forward?.m.attachments?.map((_, i) => i) ?? []);
+  const extras = useMailExtras();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const dirty = !forward && Boolean(subject.trim() || body.trim() || extras.files.length);
+  const close = () => {
+    if (!busy && (!dirty || window.confirm('Discard this message?'))) onClose();
+  };
   const send = async () => {
     setBusy(true);
     setError(null);
     try {
-      await api.composeMessage({ to, subject, body });
-      onSent(to.trim().toLowerCase());
+      await api.composeMessage({
+        to,
+        subject,
+        body,
+        ...extras.payload(),
+        ...(forward && keep.length ? { forward: { threadId: forward.thread.id, messageId: forward.m.messageId, files: keep } } : {}),
+      });
+      onSent(to[0]!);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not send');
     } finally {
@@ -1052,28 +1124,40 @@ function ComposeModal({ to: initialTo, onClose, onSent }: { to: string; onClose:
     }
   };
   return (
-    <Modal onClose={onClose}>
-      <h2 style={{ marginTop: 0 }}>New message</h2>
+    <Modal onClose={close}>
+      <h2 style={{ marginTop: 0 }}>{forward ? 'Forward' : 'New message'}</h2>
       {error && <ErrorBanner message={error} />}
-      <div style={{ display: 'grid', gap: 12 }}>
-        <label className="field">
-          <span>To</span>
-          <input type="email" value={to} onChange={(e) => setTo(e.target.value)} placeholder="name@institute.ac.in" autoFocus />
-        </label>
-        <label className="field">
+      <div style={{ display: 'grid', gap: 10 }}>
+        <AddressField label="To" value={to} onChange={setTo} autoFocus />
+        <label className="field" style={{ margin: 0 }}>
           <span>Subject</span>
           <input value={subject} onChange={(e) => setSubject(e.target.value)} />
         </label>
-        <label className="field">
-          <span>Message</span>
-          <textarea rows={9} value={body} onChange={(e) => setBody(e.target.value)} />
-        </label>
+        <DropZone x={extras}>
+          <label className="field" style={{ margin: 0 }}>
+            <span>Message</span>
+            <textarea rows={9} value={body} onChange={(e) => setBody(e.target.value)} />
+          </label>
+        </DropZone>
+        {keep.length > 0 && (
+          <div className="attach-list">
+            {keep.map((i) => (
+              <span key={i} className="file-pill">
+                📎 {forward!.m.attachments![i]!.filename} <span className="muted">{fileSize(forward!.m.attachments![i]!.size)}</span>
+                <button type="button" className="pill-x" onClick={() => setKeep(keep.filter((k) => k !== i))} aria-label={`Remove ${forward!.m.attachments![i]!.filename}`}>
+                  ×
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <MailExtras x={extras} />
       </div>
       <div className="row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
-        <button className="btn" onClick={onClose}>
+        <button className="btn" disabled={busy} onClick={close}>
           Cancel
         </button>
-        <button className="btn btn-primary" disabled={busy || !to || !subject.trim() || !body.trim()} onClick={() => void send()}>
+        <button className="btn btn-primary" disabled={busy || !allValid(to) || !subject.trim() || !body.trim() || extras.blocked} onClick={() => void send()}>
           {busy ? 'Sending…' : 'Send'}
         </button>
       </div>

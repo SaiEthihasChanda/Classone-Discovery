@@ -37,6 +37,7 @@ import { oauthClient } from './transports/gmailTransport.js';
 import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 import { clientForToken } from './mailboxService.js';
 import { isTeamEmail } from './teamMembers.js';
+import { GROUP_MAX } from './outreachService.js';
 import { classifyMail, isBounce, type MailCategory } from './mailClassifier.js';
 import { ContactModel } from '../../models/contact.model.js';
 import { inMailbox, mailboxAddress, mailboxFilter, mailboxKey, mailboxSince, sharedMailbox, type MailboxRef } from './mailboxContext.js';
@@ -90,6 +91,8 @@ export interface InboxSource {
   /** Mail in a dated window (catch-up and history import), all pages up to `cap`. Optional. */
   listIdsBetween?(folder: 'inbox' | 'sent', after: Date, before: Date | undefined, cap: number): Promise<string[]>;
   get(id: string): Promise<RawMail | null>;
+  /** One file on a message: the `index`-th, or the one with that name when the order differs. Optional. */
+  attachment?(id: string, index: number, filename: string): Promise<{ filename: string; contentType: string; content: Buffer } | null>;
   /** Marks messages read in the mailbox itself. Optional; best effort. */
   markRead?(ids: string[]): Promise<void>;
 }
@@ -133,12 +136,14 @@ export function stripQuoted(text: string): string {
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-function attachmentsOf(part: gmail_v1.Schema$MessagePart | undefined, out: NonNullable<RawMail['attachments']> = []): NonNullable<RawMail['attachments']> {
-  if (!part) return out;
-  if (part.filename) out.push({ filename: part.filename, mimeType: part.mimeType ?? undefined, size: part.body?.size ?? undefined });
-  for (const p of part.parts ?? []) attachmentsOf(p, out);
-  return out;
+/** Every part of a message that is a file, in the order attachments are listed and downloaded by. */
+function fileParts(part: gmail_v1.Schema$MessagePart | undefined): gmail_v1.Schema$MessagePart[] {
+  if (!part) return [];
+  return [...(part.filename ? [part] : []), ...(part.parts ?? []).flatMap(fileParts)];
 }
+
+const attachmentsOf = (payload: gmail_v1.Schema$MessagePart | undefined): NonNullable<RawMail['attachments']> =>
+  fileParts(payload).map((p) => ({ filename: p.filename!, mimeType: p.mimeType ?? undefined, size: p.body?.size ?? undefined }));
 
 function parseFrom(header: string): { from: string; fromName?: string } {
   const m = /^\s*"?([^"<]*?)"?\s*<([^>]+)>\s*$/.exec(header);
@@ -174,6 +179,7 @@ export function gmailInboxSource(auth: ReturnType<typeof oauthClient> = oauthCli
     listSentIds: async () => (await inner.listSentIds!()).map((id) => prefix + id),
     listIdsBetween: async (folder, after, before, cap) => (await inner.listIdsBetween!(folder, after, before, cap)).map((id) => prefix + id),
     markRead: (ids) => inner.markRead!(ids.map(strip)),
+    attachment: (id, index, filename) => inner.attachment!(strip(id), index, filename),
     async get(id) {
       const mail = await inner.get(strip(id));
       return mail ? { ...mail, gmailId: prefix + mail.gmailId } : null;
@@ -214,6 +220,14 @@ function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
     async markRead(ids) {
       if (!ids.length) return;
       await gmail.users.messages.batchModify({ userId: 'me', requestBody: { ids, removeLabelIds: ['UNREAD'] } });
+    },
+    async attachment(id, index, filename) {
+      const res = await gmail.users.messages.get({ userId: 'me', id, format: 'full' });
+      const parts = fileParts(res.data.payload);
+      const part = parts[index]?.filename === filename ? parts[index] : parts.find((p) => p.filename === filename);
+      if (!part) return null;
+      const data = part.body?.attachmentId ? (await gmail.users.messages.attachments.get({ userId: 'me', messageId: id, id: part.body.attachmentId })).data.data : part.body?.data;
+      return { filename, contentType: part.mimeType ?? 'application/octet-stream', content: Buffer.from(data ?? '', 'base64url') };
     },
     async get(id) {
       const res = await gmail.users.messages.get({ userId: 'me', id, format: 'full' });
@@ -304,8 +318,6 @@ async function findThread(gmailThreadId: string | undefined, email: string, refe
   return t ? repositories.threads.findById(String(t._id)) : null;
 }
 
-/** A mail to more people than this is a mass mail: all recipients are recorded, but it shows only under its main one. */
-const GROUP_MAX = 25;
 const addressed = (mail: RawMail) => mail.recipients ?? { to: mail.to ? [{ email: mail.to.toLowerCase(), name: mail.toName }] : [], cc: [], bcc: [] };
 
 /** The recipients who are not us, not teammates and not automated addresses, in To, Cc, Bcc order. */
@@ -844,9 +856,22 @@ let activeSource: InboxSource | null = null;
 /** Each connected person's mailbox being read, by mailbox key (the shared one included). */
 const boxes = new Map<string, { ref: MailboxRef; source: InboxSource; token?: string; caughtUp: boolean; historyChecked?: boolean }>();
 
+/** The reader of the mailbox being worked in, when it is connected. */
+const currentSource = (): InboxSource | null => boxes.get(mailboxKey())?.source ?? (mailboxKey() === sharedMailbox() ? activeSource : null);
+
+/** One file on a message, from the mailbox it is in. */
+export async function attachmentFromMailbox(messageId: string, index: number, filename: string) {
+  const source = currentSource();
+  if (!source?.attachment) throw new ApiError(409, 'This mailbox is not connected, so its files cannot be fetched. Connect Gmail again.');
+  return source.attachment(messageId, index, filename).catch((e: { code?: number | string }) => {
+    if (Number(e?.code) === 404) return null;
+    throw e;
+  });
+}
+
 /** Marks messages read in the mailbox too, when the poller is running with a source that can. Best effort. */
 export async function markReadInMailbox(ids: string[]): Promise<void> {
-  const source = boxes.get(mailboxKey())?.source ?? (mailboxKey() === sharedMailbox() ? activeSource : null);
+  const source = currentSource();
   if (!source?.markRead || !ids.length) return;
   try {
     await source.markRead(ids);

@@ -11,6 +11,7 @@ import { env } from '../../config/env.js';
 import { repositories } from '../../repositories/index.js';
 import { ApiError } from '../../middleware/errorHandler.js';
 import type { EmailThread, Lead, MessageType } from '../../types/domain.js';
+import { EmailThreadModel } from '../../models/emailThread.model.js';
 import { LeadModel } from '../../models/lead.model.js';
 import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 import { escapeRegex } from '../../utils/regex.js';
@@ -20,6 +21,9 @@ import { ContactModel, touchContact } from '../../models/contact.model.js';
 import { logActivity } from '../activity/activityService.js';
 import { draftOutreachEmail } from './outreachDraftService.js';
 import { getEmailTransport, getTransportFor, type EmailMessage } from './transports/index.js';
+
+/** A mail to more people than this is a mass mail: it shows only under its main recipient. */
+export const GROUP_MAX = 25;
 
 const DRAFT_FIELDS = ['draftType', 'draftSubject', 'draftBody', 'draftModel', 'draftCreatedAt', 'draftIntent'];
 
@@ -87,7 +91,7 @@ export async function draftOutreachForLead(leadId: string, options: { interactiv
 }
 
 /** Sends a thread's pending draft and records it as a real message. The only path that actually sends email. */
-export async function approveAndSendOutreach(threadId: string, options: { sentBy?: string; replyAll?: boolean } = {}): Promise<EmailThread> {
+export async function approveAndSendOutreach(threadId: string, options: { sentBy?: string } & SendExtras = {}): Promise<EmailThread> {
   const thread = await repositories.threads.findById(threadId);
   if (!thread) throw ApiError.notFound('Thread');
   if (thread.status !== 'draft' || !thread.draftBody || !thread.draftSubject || !thread.draftType) {
@@ -109,7 +113,8 @@ export async function approveAndSendOutreach(threadId: string, options: { sentBy
 
   const updated = await sendOnThread(thread, {
     to: email,
-    cc: options.replyAll && isResponse ? await replyAllCc(thread, email) : undefined,
+    ...(await extraRecipients(thread, email, isResponse ? options : { ...options, replyAll: false })),
+    attachments: options.attachments,
     subject: thread.draftSubject,
     body: thread.draftBody,
     type: thread.draftType,
@@ -165,6 +170,23 @@ export async function replyAllCc(thread: EmailThread, to: string): Promise<strin
   return ok;
 }
 
+/** What a person may add when sending: the others on the mail, more people, files. */
+export interface SendExtras {
+  replyAll?: boolean;
+  cc?: string[];
+  bcc?: string[];
+  attachments?: EmailMessage['attachments'];
+}
+
+/** Cc and Bcc of a mail to `to`: reply-all's people plus the ones added by hand, each address once. */
+export async function extraRecipients(thread: EmailThread, to: string, extras: SendExtras): Promise<{ cc?: string[]; bcc?: string[] }> {
+  const seen = new Set([to.toLowerCase()]);
+  const unique = (list: string[]) => list.map((a) => a.trim().toLowerCase()).filter((a) => a && !seen.has(a) && seen.add(a));
+  const cc = unique([...(extras.replyAll ? await replyAllCc(thread, to) : []), ...(extras.cc ?? [])]);
+  const bcc = unique(extras.bcc ?? []);
+  return { cc: cc.length ? cc : undefined, bcc: bcc.length ? bcc : undefined };
+}
+
 /**
  * Who a mail on this conversation goes to. An answer goes to whoever wrote last (a colleague may have
  * answered); a follow-up, check-in or first email goes to the person the conversation is with: the lead when
@@ -195,7 +217,9 @@ export async function recipientOf(thread: EmailThread, kind?: 'answer' | 'outrea
 
 export interface SendOnThreadInput {
   to: string;
+  alsoTo?: string[];
   cc?: string[];
+  bcc?: string[];
   subject: string;
   body: string;
   html?: string;
@@ -241,7 +265,9 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
   const headerIds = thread.messages.map((m) => m.rfcMessageId).filter((id): id is string => Boolean(id));
   const sent = await transport.send({
     to: input.to,
+    alsoTo: input.alsoTo?.length ? input.alsoTo : undefined,
     cc: input.cc?.length ? input.cc : undefined,
+    bcc: input.bcc?.length ? input.bcc : undefined,
     subject: input.subject,
     text: input.body,
     html: input.html,
@@ -253,6 +279,8 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
   });
 
   const now = new Date();
+  // Inline images (a campaign's pictures, the logo) are part of the body, not files to list.
+  const files = (input.attachments ?? []).filter((a) => !a.cid).map((a) => ({ filename: a.filename, mimeType: a.contentType, size: a.content.length }));
   await repositories.threads.appendMessage(thread.id, {
     messageId: sent.providerMessageId,
     direction: 'outbound',
@@ -260,14 +288,18 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
     subject: input.subject,
     bodyText: input.body,
     sentAt: now,
-    to: [input.to.toLowerCase()],
+    to: [input.to, ...(input.alsoTo ?? [])].map((a) => a.toLowerCase()),
     cc: input.cc ?? [],
+    ...(input.bcc?.length ? { bcc: input.bcc } : {}),
+    attachments: files.length ? files : undefined,
     draftedBy: input.draftedBy,
     approvedBy: 'human',
     sentBy: input.sentBy,
     aiDraftModel: input.aiDraftModel,
     rfcMessageId: sent.rfcMessageId,
   });
+
+  await noteRecipients(thread, [input.to, ...(input.alsoTo ?? []), ...(input.cc ?? []), ...(input.bcc ?? [])], now);
 
   if (input.holding) {
     const kept = await repositories.threads.updateById(
@@ -298,8 +330,17 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
   );
   // The lead carries a denormalised rollup of its active thread, so list views need no join.
   if (thread.leadId) await repositories.leads.updateById(thread.leadId, { followUpStatusSummary: input.closes ? 'closed' : 'in_progress', activeThreadId: thread.id });
-  if (!thread.team) await touchContact(input.to, { lastMessageAt: now });
+  if (!(await isTeamEmail(input.to))) await touchContact(input.to, { lastMessageAt: now });
   return updated ?? thread;
+}
+
+/** A mail to several people: the conversation shows under each of them (teammates aside), like one read from Gmail. */
+async function noteRecipients(thread: EmailThread, to: string[], at: Date): Promise<void> {
+  const people: string[] = [];
+  for (const a of new Set(to.map((e) => e.toLowerCase()))) if (!(await isTeamEmail(a))) people.push(a);
+  if (people.length < 2 || people.length > GROUP_MAX) return;
+  await EmailThreadModel.updateOne({ _id: thread.id }, { $addToSet: { participants: { $each: people } } });
+  for (const p of people) await touchContact(p, { lastMessageAt: at });
 }
 
 /** Discards a pending draft without sending it — the thread falls back to no draft (not deleted, so its history is kept). */

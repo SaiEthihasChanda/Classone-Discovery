@@ -239,6 +239,9 @@ export interface Person {
   lastSubject?: string;
   lastDirection?: 'inbound' | 'outbound';
   team?: boolean;
+  /** Everyone else on the latest mail: the first few, and how many in all. */
+  others?: string[];
+  othersCount?: number;
 }
 
 export type PeopleFilter = 'all' | 'needs_reply' | 'overdue' | 'unread' | 'drafts' | 'leads' | 'new';

@@ -59,6 +59,12 @@ export function errorHandler(
     return;
   }
 
+  // A request body over its size limit (body-parser).
+  if ((err as { type?: string })?.type === 'entity.too.large') {
+    res.status(413).json({ error: 'That is too large to send.' });
+    return;
+  }
+
   const message = err instanceof Error ? err.message : 'Unknown error';
   console.error('[error]', err);
 

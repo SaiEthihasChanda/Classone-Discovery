@@ -122,6 +122,15 @@ export async function openApiFile(url: string, opts: { download?: boolean; fallb
 
 export type Role = 'admin' | 'sales' | 'viewer' | 'pending';
 
+/** What a mail carries besides its text. */
+export interface MailExtrasInput {
+  replyAll?: boolean;
+  cc?: string[];
+  bcc?: string[];
+  /** Ids of uploaded files. */
+  attachments?: string[];
+}
+
 export interface MailboxStatus {
   available: boolean;
   connected: boolean;
@@ -477,6 +486,8 @@ export const api = {
         theirMessage?: { subject: string; body: string; intent?: string; at: string };
         draft?: { subject?: string; body: string; type?: string };
         autoReplyDueAt?: string;
+        others?: string[];
+        othersCount?: number;
         autoReplySent: boolean;
         conversations: number;
       }>;
@@ -515,13 +526,26 @@ export const api = {
     }>(`/public/drafts/${encodeURIComponent(token)}`),
   sendPublicDraft: (token: string) => request<{ ok: true; to: string }>(`/public/drafts/${encodeURIComponent(token)}/send`, { method: 'POST' }),
   markConversationRead: (threadId: string) => request<{ ok: true }>(`/conversations/threads/${threadId}/read`, { method: 'POST' }),
-  replyOnConversation: (threadId: string, body: string, replyAll = false) =>
-    request<EmailThread>(`/conversations/threads/${threadId}/reply`, { method: 'POST', body: JSON.stringify({ body, replyAll }) }),
+  replyOnConversation: (threadId: string, body: string, extras: MailExtrasInput = {}) =>
+    request<EmailThread>(`/conversations/threads/${threadId}/reply`, { method: 'POST', body: JSON.stringify({ body, ...extras }) }),
+  /** A file for a mail being written; the mail then names it by this id. */
+  uploadAttachment: (file: File) =>
+    request<{ id: string; filename: string; size: number }>(`/conversations/attachments?${new URLSearchParams({ name: file.name, type: file.type })}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    }),
+  /** A file on a mail, fetched from Gmail. */
+  attachment: async (threadId: string, messageId: string, index: number): Promise<Blob> => {
+    const response = await fetch(`${BASE_URL}/conversations/threads/${threadId}/messages/${encodeURIComponent(messageId)}/attachments/${index}`, { headers: await authHeaders() });
+    if (!response.ok) throw new ApiError(response.status, (await response.json().catch(() => null))?.error ?? 'Could not download the file');
+    return response.blob();
+  },
   aiDraftReply: (threadId: string) => request<{ body: string; model: string }>(`/conversations/threads/${threadId}/ai-draft`, { method: 'POST' }),
-  sendWaitingDraft: (threadId: string, replyAll = false) =>
-    request<EmailThread>(`/conversations/threads/${threadId}/send-draft`, { method: 'POST', body: JSON.stringify({ replyAll }) }),
+  sendWaitingDraft: (threadId: string, extras: MailExtrasInput = {}) =>
+    request<EmailThread>(`/conversations/threads/${threadId}/send-draft`, { method: 'POST', body: JSON.stringify(extras) }),
   discardWaitingDraft: (threadId: string) => request<EmailThread>(`/conversations/threads/${threadId}/discard-draft`, { method: 'POST' }),
-  composeMessage: (input: { to: string; subject: string; body: string }) =>
+  composeMessage: (input: { to: string[]; subject: string; body: string; forward?: { threadId: string; messageId: string; files: number[] } } & MailExtrasInput) =>
     request<EmailThread>('/conversations/compose', { method: 'POST', body: JSON.stringify(input) }),
   listThreads: (status?: EmailThread['status']) =>
     request<{ items: Array<EmailThread & { leadName?: string; leadInstitution?: string }> }>(

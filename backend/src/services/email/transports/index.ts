@@ -4,6 +4,7 @@ import { env } from '../../../config/env.js';
 import { EtherealTransport } from './etherealTransport.js';
 import { GmailTransport } from './gmailTransport.js';
 import { ApiError } from '../../../middleware/errorHandler.js';
+import { AppUserModel } from '../../../models/appUser.model.js';
 import { MailboxAccountModel } from '../../../models/mailboxAccount.model.js';
 import { clientForToken } from '../mailboxService.js';
 import { sharedMailbox } from '../mailboxContext.js';
@@ -43,7 +44,8 @@ function guarded(t: EmailTransport): EmailTransport {
         console.log(`[email] not sent to ${m.to} — a reserved example/test address`);
         return { providerMessageId: `skipped-${Date.now()}` };
       }
-      if (m.cc?.some(isReservedAddress)) m = { ...m, cc: m.cc.filter((a) => !isReservedAddress(a)) };
+      const real = (list?: string[]) => list?.filter((a) => !isReservedAddress(a));
+      if (m.alsoTo ?? m.cc ?? m.bcc) m = { ...m, alsoTo: real(m.alsoTo), cc: real(m.cc), bcc: real(m.bcc) };
       if (m.html?.includes(`cid:${LOGO_CID}`) && !m.attachments?.some((a) => a.cid === LOGO_CID)) {
         m = { ...m, attachments: [...(m.attachments ?? []), ...logoAttachment()!] };
       }
@@ -67,7 +69,8 @@ export async function getTransportFor(mailbox: string | undefined): Promise<Emai
   if (!mailbox || mailbox === sharedMailbox() || env.EMAIL_PROVIDER !== 'gmail') return getEmailTransport();
   const acc = await MailboxAccountModel.findOne({ email: mailbox }).lean();
   if (!acc) throw new ApiError(409, 'Connect your Gmail first: this mailbox is not connected.');
-  return guarded(new GmailTransport({ auth: () => clientForToken(acc.refreshToken), address: acc.gmailAddress, name: acc.gmailAddress }));
+  const user = await AppUserModel.findOne({ email: mailbox }, { name: 1 }).lean();
+  return guarded(new GmailTransport({ auth: () => clientForToken(acc.refreshToken), address: acc.gmailAddress, name: user?.name || acc.gmailAddress }));
 }
 
 /** Test seam (tests see every message, reserved addresses included). */

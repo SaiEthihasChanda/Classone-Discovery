@@ -537,6 +537,41 @@ export async function runInboxTests(check: Check): Promise<void> {
       assert.equal(((await ContactModel.findOne({ email: 'grp.b@uni.example' }).lean()) as any).doNotContact, true);
     });
 
+    await check('files and several recipients: sent, recorded, listed and downloaded only from the own mailbox', async () => {
+      const conv = await import('../services/email/conversationService.js');
+      const files = await import('../services/email/attachments.js');
+      const { setActiveInboxSource } = await import('../services/email/inboxPoller.js');
+      const { inMailbox } = await import('../services/email/mailboxContext.js');
+      sent.length = 0;
+      const up = await files.saveUpload('../../etc/Quote "final".pdf', 'application/pdf', Buffer.from('%PDF'));
+      assert.equal(up.filename, 'Quote final.pdf', 'no folders or quotes in the name');
+      await assert.rejects(() => inMailbox({ key: 'someone.else@x.example', address: 'x' }, () => files.readUploads([up.id])), /attach it again/, "never another person's upload");
+      const attachments = await files.readUploads([up.id]);
+      const t = await conv.composeMessage({ to: ['Multi.One@uni.example', 'multi.two@uni.example'], cc: ['multi.three@uni.example', 'multi.one@uni.example'], bcc: ['multi.four@uni.example'], subject: 'Three of you', body: 'zanzibar quotation', attachments });
+      const m = sent[0] as any;
+      assert.deepEqual([m.to, m.alsoTo, m.cc, m.bcc], ['multi.one@uni.example', ['multi.two@uni.example'], ['multi.three@uni.example'], ['multi.four@uni.example']], 'each address once');
+      assert.equal(m.attachments[0].content.toString(), '%PDF');
+      const msg = (await repositories.threads.findById(t.id))!.messages[0]!;
+      assert.equal(msg.attachments![0]!.filename, 'Quote final.pdf');
+      assert.equal(msg.attachments![0]!.size, 4);
+
+      const row = (await conv.listPeople('all')).find((p) => p.email === 'multi.two@uni.example')!;
+      assert.equal(row.othersCount, 3, 'the list says who else it went to');
+      assert.ok(row.others.includes('multi.three@uni.example') && !row.others.includes('multi.two@uni.example'));
+      assert.ok((await conv.listPeople('all', 'zanzibar')).some((p) => p.email === 'multi.one@uni.example'), 'search finds words in the mail');
+
+      await conv.replyOnThread(t.id, 'One more thing', undefined, { cc: ['added@uni.example'] });
+      assert.deepEqual((sent.at(-1) as any).cc, ['added@uni.example']);
+
+      setActiveInboxSource({ listRecentIds: async () => [], get: async () => null, attachment: async (_id, i, filename) => ({ filename, contentType: 'application/pdf', content: Buffer.from(`file ${i}`) }) });
+      assert.equal((await files.fetchAttachment(t.id, msg.messageId, 0)).content.toString(), 'file 0');
+      await assert.rejects(() => files.fetchAttachment(t.id, msg.messageId, 5), /not found/);
+      await assert.rejects(() => inMailbox({ key: 'someone.else@x.example', address: 'x' }, () => files.fetchAttachment(t.id, msg.messageId, 0)), /not found/);
+      setActiveInboxSource(null);
+      await files.dropUploads([up.id]);
+      await assert.rejects(() => files.readUploads([up.id]), /attach it again/);
+    });
+
     await check('group mail: a teammate first in To, or answering a customer, never makes it a team conversation; list mail on our own thread is kept', async () => {
       const { processSentMail, startHistoryImport, historyImportStatus } = await import('../services/email/inboxPoller.js');
       const { mailboxAddress } = await import('../services/email/mailboxContext.js');

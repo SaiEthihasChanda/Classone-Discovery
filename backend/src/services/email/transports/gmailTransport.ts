@@ -8,6 +8,7 @@
  * from running `npm run gmail:auth` once — see `scripts/gmailAuth.ts`.
  */
 import { randomUUID } from 'node:crypto';
+import { Readable } from 'node:stream';
 import { google } from 'googleapis';
 import MailComposer from 'nodemailer/lib/mail-composer';
 import { env } from '../../../config/env.js';
@@ -25,12 +26,16 @@ export function oauthClient() {
   return client;
 }
 
-async function buildRawMessage(message: EmailMessage, messageId: string, own?: { address: string; name?: string }): Promise<string> {
+/** Above this the mail goes through Gmail's upload endpoint: the plain one refuses large bodies. */
+const PLAIN_SEND_MAX = 3 * 1024 * 1024;
+
+async function buildMessage(message: EmailMessage, messageId: string, own?: { address: string; name?: string }): Promise<Buffer> {
   const mail = new MailComposer({
     messageId,
-    from: own ? `"${own.name ?? own.address}" <${own.address}>` : `"${env.EMAIL_FROM_NAME}" <${env.EMAIL_FROM_ADDRESS}>`,
-    to: message.to,
+    from: own ? { name: own.name ?? own.address, address: own.address } : `"${env.EMAIL_FROM_NAME}" <${env.EMAIL_FROM_ADDRESS}>`,
+    to: [message.to, ...(message.alsoTo ?? [])],
     cc: message.cc,
+    bcc: message.bcc,
     subject: message.subject,
     text: message.text,
     html: message.html,
@@ -39,8 +44,10 @@ async function buildRawMessage(message: EmailMessage, messageId: string, own?: {
     headers: { 'X-ClassOne-App': '1', ...(message.listUnsubscribe ? { 'List-Unsubscribe': message.listUnsubscribe } : {}), ...(message.internal ? { 'X-ClassOne-Notice': 'internal' } : {}) },
     references: message.references?.join(' '),
   });
-  const built = (await mail.compile().build()) as Buffer;
-  return built.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const node = mail.compile();
+  // Gmail reads the recipients from the headers (and removes Bcc before delivering): without this the Bcc people get nothing.
+  node.keepBcc = true;
+  return (await node.build()) as Buffer;
 }
 
 export class GmailTransport implements EmailTransport {
@@ -55,8 +62,11 @@ export class GmailTransport implements EmailTransport {
     // Our own Message-ID, so the next message's In-Reply-To can point at it even if reading it back fails.
     const domain = (this.own?.address ?? env.EMAIL_FROM_ADDRESS).split('@')[1] ?? 'classone.local';
     const ourMessageId = `<${randomUUID()}@${domain}>`;
-    const raw = await buildRawMessage(message, ourMessageId, this.own);
-    const response = await gmail.users.messages.send({ userId: 'me', requestBody: { raw, ...(message.threadId ? { threadId: message.threadId } : {}) } });
+    const mime = await buildMessage(message, ourMessageId, this.own);
+    const inThread = message.threadId ? { threadId: message.threadId } : {};
+    const response = await (mime.length > PLAIN_SEND_MAX
+      ? gmail.users.messages.send({ userId: 'me', requestBody: inThread, media: { mimeType: 'message/rfc822', body: Readable.from(mime) } })
+      : gmail.users.messages.send({ userId: 'me', requestBody: { raw: mime.toString('base64url'), ...inThread } }));
     const id = response.data.id ?? '';
     // Gmail may rewrite Message-ID; read back the one it actually sent (needs the read scope — best effort).
     let rfcMessageId = ourMessageId;

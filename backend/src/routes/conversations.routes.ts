@@ -1,7 +1,7 @@
 /**
  * Conversations — the sales mailbox organised by person (services/email/conversationService.ts).
  */
-import { Router } from 'express';
+import express, { Router } from 'express';
 import { z } from 'zod';
 import { ApiError, asyncHandler } from '../middleware/errorHandler.js';
 import { GeminiHttpError } from '../services/ai/geminiProvider.js';
@@ -21,8 +21,9 @@ import {
   type PeopleFilter,
 } from '../services/email/conversationService.js';
 import { assertOwnThreadId } from '../services/email/conversationService.js';
-import { approveAndSendOutreach, rejectDraft } from '../services/email/outreachService.js';
+import { approveAndSendOutreach, rejectDraft, type SendExtras } from '../services/email/outreachService.js';
 import { getFollowUpMode, setFollowUpMode } from '../services/email/followUpScheduler.js';
+import { assertSize, dropUploads, fetchAttachment, MAX_MAIL_BYTES, readUploads, saveUpload, type MailFile } from '../services/email/attachments.js';
 import { ContactModel } from '../models/contact.model.js';
 
 export const conversationsRouter = Router();
@@ -206,11 +207,46 @@ conversationsRouter.post(
   }),
 );
 
+/** One file for a mail being written: the raw bytes, its name and type in the query. Send names it by the id returned. */
+conversationsRouter.post(
+  '/attachments',
+  express.raw({ type: 'application/octet-stream', limit: MAX_MAIL_BYTES }),
+  asyncHandler(async (req, res) => {
+    const q = z.object({ name: z.string().min(1).max(400), type: z.string().max(200).default('') }).parse(req.query);
+    if (!Buffer.isBuffer(req.body)) throw ApiError.badRequest('No file was sent.');
+    res.status(201).json(await saveUpload(q.name, q.type, req.body));
+  }),
+);
+
+/** A file on a mail, as a download (never shown inline: it came from outside). */
+conversationsRouter.get(
+  '/threads/:id/messages/:messageId/attachments/:index',
+  asyncHandler(async (req, res) => {
+    const index = z.coerce.number().int().min(0).max(500).parse(req.params.index);
+    const file = await fetchAttachment(threadId(req.params.id), req.params.messageId!, index);
+    res.attachment(file.filename);
+    res.set({ 'Content-Type': 'application/octet-stream', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'private, no-store' });
+    res.send(file.content);
+  }),
+);
+
+const addresses = z.array(z.string().trim().email()).max(50);
+const extrasSchema = z.object({ replyAll: z.boolean().optional(), cc: addresses.optional(), bcc: addresses.optional(), attachments: z.array(z.string().uuid()).max(30).optional() });
+
+/** Runs a send with its uploaded files, which are dropped once it went out. */
+async function withFiles<T>(extras: z.infer<typeof extrasSchema>, send: (e: SendExtras) => Promise<T>, more: MailFile[] = []): Promise<T> {
+  const files = [...more, ...(await readUploads(extras.attachments))];
+  assertSize(files);
+  const result = await send({ replyAll: extras.replyAll, cc: extras.cc, bcc: extras.bcc, attachments: files.length ? files : undefined });
+  await dropUploads(extras.attachments);
+  return result;
+}
+
 conversationsRouter.post(
   '/threads/:id/reply',
   asyncHandler(async (req, res) => {
-    const body = z.object({ body: z.string().min(1).max(20_000), replyAll: z.boolean().optional() }).parse(req.body ?? {});
-    res.json(await replyOnThread(threadId(req.params.id), body.body, req.user?.email, body.replyAll));
+    const body = extrasSchema.extend({ body: z.string().min(1).max(20_000) }).parse(req.body ?? {});
+    res.json(await withFiles(body, (extras) => replyOnThread(threadId(req.params.id), body.body, req.user?.email, extras)));
   }),
 );
 
@@ -235,8 +271,8 @@ conversationsRouter.post(
   '/threads/:id/send-draft',
   asyncHandler(async (req, res) => {
     await assertOwnThreadId(threadId(req.params.id));
-    const body = z.object({ replyAll: z.boolean().optional() }).parse(req.body ?? {});
-    res.json(await approveAndSendOutreach(threadId(req.params.id), { sentBy: req.user?.email, replyAll: body.replyAll }));
+    const body = extrasSchema.parse(req.body ?? {});
+    res.json(await withFiles(body, (extras) => approveAndSendOutreach(threadId(req.params.id), { sentBy: req.user?.email, ...extras })));
   }),
 );
 
@@ -251,7 +287,18 @@ conversationsRouter.post(
 conversationsRouter.post(
   '/compose',
   asyncHandler(async (req, res) => {
-    const body = z.object({ to: z.string().email(), subject: z.string().min(1).max(300), body: z.string().min(1).max(20_000) }).parse(req.body ?? {});
-    res.status(201).json(await composeMessage({ ...body, sentBy: req.user?.email }));
+    const body = extrasSchema
+      .omit({ replyAll: true })
+      .extend({
+        to: addresses.min(1),
+        subject: z.string().min(1).max(300),
+        body: z.string().min(1).max(100_000),
+        /** Forwarding: files of an existing message to send along. */
+        forward: z.object({ threadId: objectId, messageId: z.string().min(1), files: z.array(z.number().int().min(0)).max(50) }).optional(),
+      })
+      .parse(req.body ?? {});
+    const forwarded: MailFile[] = [];
+    for (const i of body.forward?.files ?? []) forwarded.push(await fetchAttachment(body.forward!.threadId, body.forward!.messageId, i));
+    res.status(201).json(await withFiles(body, (extras) => composeMessage({ to: body.to, subject: body.subject, body: body.body, sentBy: req.user?.email, cc: extras.cc, bcc: extras.bcc, attachments: extras.attachments }), forwarded));
   }),
 );
