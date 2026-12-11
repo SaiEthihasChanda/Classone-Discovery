@@ -185,12 +185,12 @@ export async function runLaunchTests(check: Check): Promise<void> {
       site.push({ slug: 'launch-test-cycler-2', title: 'Launch Test Cycler Two', group: 'energy', category: 'battery', tags: [], images: [] });
       await watcher.syncWebsiteCatalog();
       await launch.setLaunchSettings({ mode: 'auto', minRelevance: 50, maxRecipients: 200 });
-      const at = istAt(2026, 11, 28, 15); // Saturday 15:00 → +24 h is Sunday → Monday 09:00
+      const at = istAt(2037, 11, 28, 15); // Saturday 15:00 → +24 h is Sunday → Monday 09:00
       assert.equal(await launch.processPendingLaunches(at), 1);
       const l = (await watcher.ProductLaunchModel.findOne({ productId: 'launch-test-cycler-2' }).lean())!;
       const c = (await CampaignModel.findById(l.campaignId).lean())!;
       assert.equal(c.status, 'scheduled');
-      assert.equal(new Date(c.sendAt!).getTime(), istAt(2026, 11, 30, 9).getTime());
+      assert.equal(new Date(c.sendAt!).getTime(), istAt(2037, 11, 30, 9).getTime());
       assert.equal(await CampaignRecipientModel.countDocuments({ campaignId: l.campaignId, status: 'queued' }), 2);
       await launch.setLaunchSettings({ mode: 'manual' });
     });
@@ -199,7 +199,7 @@ export async function runLaunchTests(check: Check): Promise<void> {
       const { campaignTick } = await import('../services/campaigns/campaignService.js');
       const l = (await watcher.ProductLaunchModel.findOne({ productId: 'launch-test-cycler-2' }).lean())!;
       await CampaignModel.updateOne({ _id: l.campaignId }, { $set: { status: 'sending' } });
-      const sunday = istAt(2026, 11, 29, 11);
+      const sunday = istAt(2037, 11, 29, 11);
       assert.equal(await campaignTick(sunday), 'idle');
       assert.equal(await CampaignRecipientModel.countDocuments({ campaignId: l.campaignId, status: 'queued' }), 2, 'nothing sent on Sunday');
     });

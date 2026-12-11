@@ -32,7 +32,7 @@ export async function runWeeklySummaryTests(check: Check): Promise<void> {
     });
 
     await check('the summary has the numbers, what needs attention and a link to the dashboard; it goes to the team', async () => {
-      const s = await w.buildWeeklySummary();
+      const s = await w.buildWeeklySummary(ist(30, 9, 30));
       assert.match(s.subject, /^Weekly summary: \d+ sent, \d+ replies, \d+ enquiries$/);
       assert.match(s.html, /Emails sent/);
       assert.match(s.html, /Needs attention/);

@@ -14,6 +14,7 @@ import { startScheduleTicker, stopScheduleTicker } from './services/pipeline/pip
 import { startRunNotifier, stopRunNotifier } from './services/pipeline/runNotifier.js';
 import { startInboxPoller, stopInboxPoller } from './services/email/inboxPoller.js';
 import { startCampaignSender, stopCampaignSender } from './services/campaigns/campaignService.js';
+import { startOutbox, stopOutbox } from './services/email/outbox.js';
 import { startReplyWatch, stopReplyWatch } from './services/email/replyWatch.js';
 import { startCatalogWatcher, stopCatalogWatcher } from './services/catalog/catalogWatcher.js';
 import { startEnquiryWatcher, stopEnquiryWatcher } from './services/enquiries/enquiryWatcher.js';
@@ -43,6 +44,8 @@ async function main(): Promise<void> {
   void import('./services/email/otherMail.js').then((m) => m.backfillOtherMail()).catch((e) => console.error('[inbox] other-mail backfill failed:', e instanceof Error ? e.message : e));
   // Sends running campaigns one email at a time, at their pace, within CAMPAIGN_DAILY_CAP.
   startCampaignSender();
+  // Mail waiting to go out: the few seconds of Undo, and scheduled sends.
+  await startOutbox();
   // Overdue-reply digest to the team, and holding replies for people set to auto-reply.
   startReplyWatch();
   // New products on classonesystems.in → CRM catalog, discovery keywords, launch campaigns.
@@ -71,6 +74,7 @@ async function main(): Promise<void> {
     stopScheduler();
     stopInboxPoller();
     stopCampaignSender();
+    stopOutbox();
     stopReplyWatch();
     stopCatalogWatcher();
     stopEnquiryWatcher();

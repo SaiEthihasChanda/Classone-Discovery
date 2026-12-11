@@ -305,7 +305,88 @@ export interface SavedDraft {
   html: string;
   text: string;
   files: { id: string; name: string; size: number }[];
+  /** Forwarding: the mail, which of its files go along, and enough of it to show. */
+  forward?: { threadId: string; messageId: string; files: number[]; subject: string; preview: string; attachments: { filename: string; size?: number }[] };
   updatedAt?: string;
+}
+
+/** A mail that is waiting to go out. */
+export interface Queued {
+  queued: { id: string; sendAt: string };
+}
+
+export interface OutboxItem {
+  id: string;
+  threadId?: string;
+  kind: 'reply' | 'draft' | 'compose';
+  to: string[];
+  subject: string;
+  preview: string;
+  sendAt: string;
+  /** For a time the person chose, not only the seconds for Undo. */
+  scheduled: boolean;
+  status: 'waiting' | 'sending' | 'failed';
+  error?: string;
+}
+
+export type MailBox = 'inbox' | 'sent' | 'starred' | 'archived' | 'snoozed' | 'trash' | 'all';
+
+/** A row of the mailbox as a list. */
+export interface MailRow {
+  id: string;
+  threadId: string;
+  /** Whose page it opens. */
+  person: string;
+  name: string;
+  subject: string;
+  snippet: string;
+  at: string;
+  unread: boolean;
+  starred: boolean;
+  files: number;
+  messages: number;
+  labels: string[];
+}
+
+export interface SavedReply {
+  name: string;
+  html: string;
+  text: string;
+}
+
+export interface Vacation {
+  on: boolean;
+  /** yyyy-mm-dd */
+  from?: string;
+  until?: string;
+  html: string;
+  text: string;
+}
+
+export type InviteAnswer = 'accepted' | 'tentative' | 'declined';
+
+/** A calendar invitation on a mail. */
+export interface Invite {
+  method: string;
+  summary: string;
+  location?: string;
+  /** ISO time, or yyyy-mm-dd when all day. */
+  start?: string;
+  end?: string;
+  allDay: boolean;
+  whenText?: string;
+  organizer?: string;
+  repeats: boolean;
+  canAnswer: boolean;
+  answer?: InviteAnswer;
+}
+
+/** A mail of the other kind, read from Gmail. */
+export interface OtherMailOpened {
+  html: string | null;
+  attachments: { filename: string; size?: number }[];
+  to: string[];
+  unsubscribe?: { post?: string; link?: string; mail?: { to: string } };
 }
 
 export interface ReplyRecipients {
@@ -327,6 +408,8 @@ export interface EmailThread {
   /** Where it is (person page only). */
   folder?: 'inbox' | 'archived' | 'snoozed' | 'trash';
   starredAt?: string;
+  /** Gmail labels. */
+  labels?: string[];
   snoozedUntil?: string;
   /** A reply that was started and not sent. */
   savedDraft?: SavedDraft;

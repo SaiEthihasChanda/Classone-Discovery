@@ -15,6 +15,7 @@ import { escapeRegex } from '../../utils/regex.js';
 import { ApiError } from '../../middleware/errorHandler.js';
 import { AppUserModel } from '../../models/appUser.model.js';
 import { ContactModel, touchContact } from '../../models/contact.model.js';
+import type { PipelineStage } from 'mongoose';
 import { EmailThreadModel } from '../../models/emailThread.model.js';
 import { LeadModel } from '../../models/lead.model.js';
 import { repositories } from '../../repositories/index.js';
@@ -26,6 +27,7 @@ import { markReadInMailbox } from './inboxPoller.js';
 import { isTeamEmail } from './teamMembers.js';
 import { folderOf } from './mailActions.js';
 import { replyDrafts, type SavedDraft } from './mailDrafts.js';
+import { queuedThreads } from './outbox.js';
 import { mailboxFilter, mailboxKey, sharedMailbox } from './mailboxContext.js';
 import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 import { draftOutreachEmail } from './outreachDraftService.js';
@@ -76,6 +78,39 @@ const NO_ANSWER = ['unsubscribe', 'out_of_office', 'not_interested'];
 
 const emailKey = { $toLower: { $ifNull: ['$contactEmail', '$leadEmailSnapshot'] } };
 
+/** Works out `owner`, `live` (its mails that are not deleted), `last`, `writer` (their latest) and `folder`. */
+export const folderStages = (): PipelineStage.AddFields[] => [
+  {
+    $addFields: {
+      owner: emailKey,
+      live: { $filter: { input: '$messages', cond: { $not: ['$$this.trashedAt'] } } },
+    },
+  },
+  { $addFields: { gone: { $and: [{ $gt: [{ $size: '$messages' }, 0] }, { $eq: [{ $size: '$live' }, 0] }] } } },
+  { $addFields: { live: { $cond: ['$gone', '$messages', '$live'] } } },
+  {
+    $addFields: {
+      last: { $arrayElemAt: ['$live', -1] },
+      writer: { $arrayElemAt: [{ $filter: { input: '$live', cond: { $eq: ['$$this.direction', 'inbound'] } } }, -1] },
+    },
+  },
+  // Which folder it is in (the same rules as folderOf in mailActions.ts).
+  {
+    $addFields: {
+      folder: {
+        $switch: {
+          branches: [
+            { case: '$gone', then: 'trash' },
+            { case: { $and: [{ $gt: ['$snoozedUntil', new Date()] }, { $gte: ['$snoozedAt', { $ifNull: ['$last.sentAt', EPOCH] }] }] }, then: 'snoozed' },
+            { case: { $and: [{ $gt: ['$archivedAt', EPOCH] }, { $gte: ['$archivedAt', { $ifNull: ['$last.sentAt', EPOCH] }] }] }, then: 'archived' },
+          ],
+          default: 'inbox',
+        },
+      },
+    },
+  },
+];
+
 /** The conversations a list shows. Search looks everywhere but the trash, like Gmail's. */
 function inFolder(filter: PeopleFilter, q: string): Record<string, unknown> {
   if (filter === 'starred') return { starredAt: { $gt: EPOCH }, folder: { $ne: 'trash' } };
@@ -89,35 +124,7 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
     // Only the signed-in person's own mailbox.
     // Spam conversations are hidden (their mail is under Other mail).
     { $match: { ...mailboxFilter(), closedReason: { $ne: 'spam' } } },
-    {
-      $addFields: {
-        owner: emailKey,
-        live: { $filter: { input: '$messages', cond: { $not: ['$$this.trashedAt'] } } },
-      },
-    },
-    { $addFields: { gone: { $and: [{ $gt: [{ $size: '$messages' }, 0] }, { $eq: [{ $size: '$live' }, 0] }] } } },
-    { $addFields: { live: { $cond: ['$gone', '$messages', '$live'] } } },
-    {
-      $addFields: {
-        last: { $arrayElemAt: ['$live', -1] },
-        writer: { $arrayElemAt: [{ $filter: { input: '$live', cond: { $eq: ['$$this.direction', 'inbound'] } } }, -1] },
-      },
-    },
-    // Which folder it is in (the same rules as folderOf in mailActions.ts).
-    {
-      $addFields: {
-        folder: {
-          $switch: {
-            branches: [
-              { case: '$gone', then: 'trash' },
-              { case: { $and: [{ $gt: ['$snoozedUntil', new Date()] }, { $gte: ['$snoozedAt', { $ifNull: ['$last.sentAt', EPOCH] }] }] }, then: 'snoozed' },
-              { case: { $and: [{ $gt: ['$archivedAt', EPOCH] }, { $gte: ['$archivedAt', { $ifNull: ['$last.sentAt', EPOCH] }] }] }, then: 'archived' },
-            ],
-            default: 'inbox',
-          },
-        },
-      },
-    },
+    ...folderStages(),
     { $match: inFolder(filter, q) },
     // A group conversation shows under everyone on it; what waits for us counts under whoever wrote last.
     { $addFields: { people: { $setUnion: [['$owner'], { $ifNull: ['$participants', []] }] } } },
@@ -329,7 +336,7 @@ async function replyRecipients(thread: EmailThread): Promise<ReplyRecipients> {
   return { to: email, name: contact.name, cc: email ? await replyAllCc(thread, email) : [] };
 }
 
-async function namesOf(emails: string[]): Promise<Record<string, string>> {
+export async function namesOf(emails: string[]): Promise<Record<string, string>> {
   const list = [...new Set(emails.filter(Boolean).map((e) => e.toLowerCase()))];
   const [users, contacts] = await Promise.all([AppUserModel.find({ email: { $in: list } }, { email: 1, name: 1 }).lean(), ContactModel.find({ email: { $in: list } }, { email: 1, name: 1 }).lean()]);
   const docs = [...users, ...contacts] as Array<{ email: string; name?: string | null }>;
@@ -529,6 +536,7 @@ export async function needsYouQueue(): Promise<QueueItem[]> {
   }).lean();
   const threads = (await Promise.all(docs.map((d) => repositories.threads.findById(String(d._id))))).filter((t): t is EmailThread => Boolean(t && folderOf(t) === 'inbox'));
   const saved = await replyDrafts(threads.map((t) => t.id));
+  const queued = await queuedThreads();
   const people = new Map((await listPeople('all')).map((p) => [p.email, p]));
   const overdueBefore = Date.now() - env.OVERDUE_HOURS * 3_600_000;
   const items: QueueItem[] = [];
@@ -543,6 +551,9 @@ export async function needsYouQueue(): Promise<QueueItem[]> {
     if (!email) continue;
     const lastIn = [...t.messages].reverse().find((m) => m.direction === 'inbound');
     const waiting = Boolean(t.awaitingReplySince);
+    // Answered already: the answer is waiting to go out (and they have not written since).
+    const onItsWay = queued.get(t.id);
+    if (onItsWay && !(lastIn && new Date(lastIn.sentAt) > onItsWay)) continue;
     // A first outreach draft belongs to Leads / the lead record, not to "needs you".
     // A grant note may be the first email to them, and still belongs here.
     const mail = (waiting ? lastIn : undefined) ?? t.messages.at(-1);

@@ -41,7 +41,8 @@ async function buildMessage(message: EmailMessage, messageId: string, own?: { ad
     html: message.html,
     inReplyTo: message.inReplyToMessageId,
     attachments: message.attachments,
-    headers: { 'X-ClassOne-App': '1', ...(message.listUnsubscribe ? { 'List-Unsubscribe': message.listUnsubscribe } : {}), ...(message.internal ? { 'X-ClassOne-Notice': 'internal' } : {}) },
+    icalEvent: message.icalEvent,
+    headers: { 'X-ClassOne-App': '1', ...(message.automatic ? { 'Auto-Submitted': 'auto-replied', 'X-Auto-Response-Suppress': 'All' } : {}), ...(message.listUnsubscribe ? { 'List-Unsubscribe': message.listUnsubscribe } : {}), ...(message.internal ? { 'X-ClassOne-Notice': 'internal' } : {}) },
     references: message.references?.join(' '),
   });
   const node = mail.compile();

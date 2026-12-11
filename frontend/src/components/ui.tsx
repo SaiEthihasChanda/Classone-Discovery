@@ -92,7 +92,7 @@ export function Icon({ name, size = 18 }: { name: keyof typeof paths | string; s
 }
 
 /** Closes on Escape while mounted — but an open dropdown inside closes first, so a wizard isn't lost. */
-function useEscape(onClose: () => void) {
+export function useEscape(onClose: () => void) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;

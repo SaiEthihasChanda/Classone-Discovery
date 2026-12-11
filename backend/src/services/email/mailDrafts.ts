@@ -1,4 +1,4 @@
-/** Unsent mail being written (models/mailDraft.model.ts), and the person's signature. Both belong to the mailbox. */
+/** Unsent mail being written (models/mailDraft.model.ts), the person's signature and their saved replies. All belong to the mailbox. */
 import { MailDraftModel } from '../../models/mailDraft.model.js';
 import { EmailThreadModel } from '../../models/emailThread.model.js';
 import { getState, setState } from '../../models/systemState.model.js';
@@ -16,6 +16,8 @@ export interface SavedDraft {
   html: string;
   text: string;
   files: Array<{ id: string; name: string; size: number }>;
+  /** Forwarding: the mail, which of its files go along, and enough of it to show. */
+  forward?: { threadId: string; messageId: string; files: number[]; subject: string; preview: string; attachments: Array<{ filename: string; size?: number }> };
   updatedAt?: Date;
 }
 
@@ -30,6 +32,7 @@ const view = (d: any): SavedDraft => ({
   html: d.html ?? '',
   text: d.text ?? '',
   files: (d.files ?? []).map((f: any) => ({ id: f.id, name: f.name, size: f.size })),
+  forward: d.forward ?? undefined,
   updatedAt: d.updatedAt,
 });
 
@@ -68,9 +71,20 @@ const signatureKey = () => `mailSignature:${mailboxKey()}`;
 
 export async function getSignature(): Promise<MailAddOn | null> {
   const s = await getState<MailAddOn>(signatureKey());
-  return s?.text?.trim() ? s : null;
+  return s && (s.text?.trim() || /<img/i.test(s.html)) ? s : null;
 }
 
 export async function setSignature(signature: MailAddOn): Promise<void> {
   await setState(signatureKey(), signature);
 }
+
+// --- Saved replies ----------------------------------------------------------------------------------
+
+/** Text someone sends often, put into a mail with two clicks. */
+export interface SavedReply extends MailAddOn {
+  name: string;
+}
+const repliesKey = () => `mailSavedReplies:${mailboxKey()}`;
+
+export const getSavedReplies = async (): Promise<SavedReply[]> => (await getState<SavedReply[]>(repliesKey())) ?? [];
+export const setSavedReplies = (list: SavedReply[]): Promise<unknown> => setState(repliesKey(), list);

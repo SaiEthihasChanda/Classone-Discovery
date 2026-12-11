@@ -325,6 +325,8 @@ export interface ThreadMessage {
   readAt?: Date;
   /** Deleted (in Gmail's Trash). */
   trashedAt?: Date;
+  /** A calendar invitation: what we answered. */
+  inviteAnswer?: string;
   /** Outbound: the app user who sent it (manual replies, approvals). */
   sentBy?: string;
   attachments?: Array<{ filename: string; mimeType?: string; size?: number }>;
@@ -400,6 +402,8 @@ export interface EmailThread {
   /** services/email/mailActions.ts (archivedAt, snoozedAt: the time of the last message then). */
   archivedAt?: Date;
   starredAt?: Date;
+  /** Gmail labels, by name. */
+  labels?: string[];
   snoozedUntil?: Date;
   snoozedAt?: Date;
   createdAt: Date;

@@ -62,7 +62,7 @@ export async function runScheduleTests(check: Check, base = 'http://localhost:49
       const at = await s.fieldStep(visitId, 'check_in', { email: exec, role: 'sales' }, { lat: 13.0101, lng: 80.2302, accuracy: 25 });
       assert.equal(at.status, 'checked_in');
       assert.equal(at.checkIn.lat, 13.0101);
-      const board = await s.fieldBoard(new Date());
+      const board = await s.fieldBoard(new Date(at.start));
       const me = board.find((p) => p.email === exec)!;
       assert.equal(me.state, 'at_visit');
       assert.equal(me.lastLocation!.kind, 'checkIn');

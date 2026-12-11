@@ -44,6 +44,7 @@ const QUIET = [
   /^POST \/campaigns\/ai-text$/,
   /^POST \/conversations\/threads\/[^/]+\/(read|ai-draft|action)$/,
   /^(POST|PUT) [/]conversations[/](attachments|drafts)/,
+  /^(POST|PUT) [/]conversations[/]mail[/](outbox|bulk|labels|saved-replies|other)/,
   /^POST \/roster\/pipeline\/estimate$/,
   /^POST \/schedules\/availability$/,
 ];
@@ -71,6 +72,8 @@ const ROUTES: Array<[string, string, Describe]> = [
   ['PUT', '/conversations/people/:email/do-not-contact', (p, b) => `${b.value === false ? 'Allowed emails to' : 'Marked do-not-contact:'} ${p.email}`],
   ['PUT', '/conversations/people/:email/auto-reply', (p, b) => `${b.value ? 'Turned on' : 'Turned off'} holding replies for ${p.email}`],
   ['PUT', '/conversations/people/:email/follow-up-mode', (p, b) => `Set follow-ups for ${p.email} to ${b.value ?? 'default'}`],
+  ['POST', '/conversations/mail/invite/:id/:messageId', (_p, b) => `Answered a calendar invitation: ${b.answer}`],
+  ['PUT', '/conversations/mail/vacation', (_p, b) => `Turned out-of-office replies ${b.on ? 'on' : 'off'}`],
   ['PUT', '/conversations/settings', (_p, b) => `Set follow-ups to ${b.followUpMode === 'auto' ? 'Auto' : 'Manual'}`],
   ['PUT', '/conversations/check-ins', (_p, b) => (b.enabled === undefined ? 'Changed check-in settings' : `Turned check-ins ${b.enabled ? 'on' : 'off'}`)],
   ['POST', '/campaigns', () => 'Created a campaign'],

@@ -36,6 +36,8 @@ const messageSchema = new Schema(
     readAt: Date,
     /** Deleted (in Gmail's Trash). */
     trashedAt: Date,
+    /** A calendar invitation: what we answered. */
+    inviteAnswer: String,
     sentBy: String,
     attachments: [{ _id: false, filename: String, mimeType: String, size: Number }],
     intent: String,
@@ -93,6 +95,8 @@ const emailThreadSchema = new Schema(
     // services/email/mailActions.ts. archivedAt and snoozedAt hold the time of the last message then: a newer one brings it back.
     archivedAt: Date,
     starredAt: Date,
+    /** Gmail's labels, by name. */
+    labels: { type: [String], default: undefined },
     snoozedUntil: Date,
     snoozedAt: Date,
 

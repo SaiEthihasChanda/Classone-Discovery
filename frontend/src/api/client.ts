@@ -5,7 +5,7 @@
  * feature gets consistent error messages instead of each fetch call inventing
  * its own handling.
  */
-import type { Conference, ConferenceCapture, InterestDetails, RequestAction, RequestStatus, Trip, VisitPool, VisitRequest, VisitSettings, CampaignResults,  EventInput, FieldPerson,  ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport, OtherMail, OtherMailCategory, MailProspect, ReplyRecipients, SavedDraft,
+import type { Invite, InviteAnswer, MailBox, MailRow, OtherMailOpened, OutboxItem, Queued, SavedReply, Vacation, Conference, ConferenceCapture, InterestDetails, RequestAction, RequestStatus, Trip, VisitPool, VisitRequest, VisitSettings, CampaignResults,  EventInput, FieldPerson,  ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport, OtherMail, OtherMailCategory, MailProspect, ReplyRecipients, SavedDraft,
   AudiencePreview,
   Campaign,
   CampaignAudience,
@@ -93,6 +93,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
+async function getFile(path: string): Promise<Blob> {
+  const response = await fetch(`${BASE_URL}${path}`, { headers: await authHeaders() });
+  if (!response.ok) throw new ApiError(response.status, (await response.json().catch(() => null))?.error ?? 'Could not download the file');
+  return response.blob();
+}
+
 /**
  * Fetches a file the API serves (an export, a log) with the sign-in header a
  * plain <a href> can't send, then saves it or opens it in a new tab.
@@ -122,8 +128,14 @@ export async function openApiFile(url: string, opts: { download?: boolean; fallb
 
 export type Role = 'admin' | 'sales' | 'viewer' | 'pending';
 
-export type ThreadAction = 'archive' | 'inbox' | 'trash' | 'restore' | 'star' | 'unstar' | 'unread' | 'snooze';
+export type ThreadAction = 'archive' | 'inbox' | 'trash' | 'restore' | 'star' | 'unstar' | 'read' | 'unread' | 'snooze' | 'spam';
 export type DraftInput = Partial<Omit<SavedDraft, 'key' | 'person' | 'updatedAt'>>;
+
+/** When a mail goes out: after a few seconds in which it can be undone, or at a chosen time. */
+export interface SendWhen {
+  undo?: true;
+  sendAt?: Date;
+}
 
 /** What a mail carries besides its text. */
 export interface MailExtrasInput {
@@ -486,6 +498,31 @@ export const api = {
   discardDraft: (key: string) => request<{ ok: true }>(`/conversations/drafts/${encodeURIComponent(key)}/discard`, { method: 'POST' }),
   signature: () => request<{ signature: { html: string; text: string } | null }>('/conversations/signature'),
   setSignature: (s: { html: string; text: string }) => request<unknown>('/conversations/signature', { method: 'PUT', body: JSON.stringify(s) }),
+  mailList: (opts: { box: MailBox; q?: string; label?: string; before?: string; limit?: number }) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(opts)) if (v) p.set(k, String(v));
+    return request<{ items: MailRow[]; more: boolean }>(`/conversations/mail/list?${p}`);
+  },
+  /** One action, or one label, on several conversations. */
+  mailBulk: (input: { ids: string[]; action?: ThreadAction; label?: string; on?: boolean }) =>
+    request<{ failed: number; error?: string }>('/conversations/mail/bulk', { method: 'POST', body: JSON.stringify(input) }),
+  mailLabels: () => request<{ items: string[] }>('/conversations/mail/labels'),
+  outbox: () => request<{ items: OutboxItem[] }>('/conversations/mail/outbox'),
+  /** Undo: back to being a draft. */
+  takeBack: (id: string) => request<{ draft: SavedDraft | null; threadId?: string }>(`/conversations/mail/outbox/${id}/take-back`, { method: 'POST' }),
+  sendNow: (id: string) => request<unknown>(`/conversations/mail/outbox/${id}/send-now`, { method: 'POST' }),
+  invite: (threadId: string, messageId: string) => request<{ invite: Invite | null }>(`/conversations/mail/invite/${threadId}/${encodeURIComponent(messageId)}`),
+  answerInvite: (threadId: string, messageId: string, answer: InviteAnswer) =>
+    request<unknown>(`/conversations/mail/invite/${threadId}/${encodeURIComponent(messageId)}`, { method: 'POST', body: JSON.stringify({ answer }) }),
+  otherMailOpen: (id: string) => request<OtherMailOpened>(`/conversations/mail/other/${id}`),
+  otherAttachment: (id: string, index: number) => getFile(`/conversations/mail/other/${id}/attachments/${index}`),
+  otherKeep: (id: string) => request<{ person: string; threadId: string }>(`/conversations/mail/other/${id}/keep`, { method: 'POST' }),
+  otherUnsubscribe: (id: string) => request<unknown>(`/conversations/mail/other/${id}/unsubscribe`, { method: 'POST' }),
+  otherTrash: (ids: string[]) => request<unknown>('/conversations/mail/other/trash', { method: 'POST', body: JSON.stringify({ ids }) }),
+  savedReplies: () => request<{ items: SavedReply[] }>('/conversations/mail/saved-replies'),
+  setSavedReplies: (items: SavedReply[]) => request<unknown>('/conversations/mail/saved-replies', { method: 'PUT', body: JSON.stringify({ items }) }),
+  vacation: () => request<{ vacation: Vacation | null }>('/conversations/mail/vacation'),
+  setVacation: (v: Vacation) => request<unknown>('/conversations/mail/vacation', { method: 'PUT', body: JSON.stringify(v) }),
   needsYou: () =>
     request<{
       items: Array<{
@@ -540,8 +577,8 @@ export const api = {
     }>(`/public/drafts/${encodeURIComponent(token)}`),
   sendPublicDraft: (token: string) => request<{ ok: true; to: string }>(`/public/drafts/${encodeURIComponent(token)}/send`, { method: 'POST' }),
   markConversationRead: (threadId: string) => request<{ ok: true }>(`/conversations/threads/${threadId}/read`, { method: 'POST' }),
-  replyOnConversation: (threadId: string, body: string, extras: MailExtrasInput = {}) =>
-    request<EmailThread>(`/conversations/threads/${threadId}/reply`, { method: 'POST', body: JSON.stringify({ body, ...extras }) }),
+  replyOnConversation: (threadId: string, body: string, extras: MailExtrasInput & SendWhen) =>
+    request<Queued>(`/conversations/threads/${threadId}/reply`, { method: 'POST', body: JSON.stringify({ body, ...extras }) }),
   /** A file for a mail being written; the mail then names it by this id. */
   uploadAttachment: (file: File) =>
     request<{ id: string; filename: string; size: number }>(`/conversations/attachments?${new URLSearchParams({ name: file.name, type: file.type })}`, {
@@ -550,17 +587,13 @@ export const api = {
       body: file,
     }),
   /** A file on a mail, fetched from Gmail. */
-  attachment: async (threadId: string, messageId: string, index: number): Promise<Blob> => {
-    const response = await fetch(`${BASE_URL}/conversations/threads/${threadId}/messages/${encodeURIComponent(messageId)}/attachments/${index}`, { headers: await authHeaders() });
-    if (!response.ok) throw new ApiError(response.status, (await response.json().catch(() => null))?.error ?? 'Could not download the file');
-    return response.blob();
-  },
+  attachment: (threadId: string, messageId: string, index: number) => getFile(`/conversations/threads/${threadId}/messages/${encodeURIComponent(messageId)}/attachments/${index}`),
   aiDraftReply: (threadId: string) => request<{ body: string; model: string }>(`/conversations/threads/${threadId}/ai-draft`, { method: 'POST' }),
-  sendWaitingDraft: (threadId: string, extras: MailExtrasInput = {}) =>
-    request<EmailThread>(`/conversations/threads/${threadId}/send-draft`, { method: 'POST', body: JSON.stringify(extras) }),
+  sendWaitingDraft: (threadId: string, extras: MailExtrasInput & SendWhen) =>
+    request<Queued>(`/conversations/threads/${threadId}/send-draft`, { method: 'POST', body: JSON.stringify(extras) }),
   discardWaitingDraft: (threadId: string) => request<EmailThread>(`/conversations/threads/${threadId}/discard-draft`, { method: 'POST' }),
-  composeMessage: (input: { to: string[]; subject: string; body: string; forward?: { threadId: string; messageId: string; files: number[] } } & MailExtrasInput) =>
-    request<EmailThread>('/conversations/compose', { method: 'POST', body: JSON.stringify(input) }),
+  composeMessage: (input: { to: string[]; subject: string; body: string; forward?: { threadId: string; messageId: string; files: number[] } } & MailExtrasInput & SendWhen) =>
+    request<Queued>('/conversations/compose', { method: 'POST', body: JSON.stringify(input) }),
   listThreads: (status?: EmailThread['status']) =>
     request<{ items: Array<EmailThread & { leadName?: string; leadInstitution?: string }> }>(
       `/threads${status ? `?status=${status}` : ''}`,

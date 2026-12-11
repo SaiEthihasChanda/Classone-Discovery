@@ -38,6 +38,8 @@ import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 import { clientForToken } from './mailboxService.js';
 import { isTeamEmail } from './teamMembers.js';
 import { applyGmailChanges } from './mailActions.js';
+import { importLabels } from './mailLabels.js';
+import { replyIfAway } from './vacation.js';
 import { GROUP_MAX } from './outreachService.js';
 import { classifyMail, isBounce, type MailCategory } from './mailClassifier.js';
 import { ContactModel } from '../../models/contact.model.js';
@@ -83,12 +85,18 @@ export interface RawMail {
   internal?: boolean;
   /** Sent by this app (X-ClassOne-App): the app records it on its thread itself. */
   fromApp?: boolean;
+  /** The person's own Gmail labels on it. */
+  labels?: string[];
+  /** The List-Unsubscribe header, and whether it can be done with one click. */
+  unsubscribe?: { header: string; oneClick: boolean };
 }
 
 /** Something done to a message in Gmail itself. */
 export interface GmailChange {
   id: string;
-  change: 'read' | 'unread' | 'archived' | 'inbox' | 'trashed' | 'untrashed' | 'starred' | 'unstarred' | 'spam' | 'not_spam';
+  change: 'read' | 'unread' | 'archived' | 'inbox' | 'trashed' | 'untrashed' | 'starred' | 'unstarred' | 'spam' | 'not_spam' | 'labeled' | 'unlabeled';
+  /** labeled / unlabeled: which. */
+  label?: string;
 }
 
 /** Where mail comes from — Gmail in the app, a fake in tests. */
@@ -112,6 +120,12 @@ export interface InboxSource {
   changes?(since: string | undefined): Promise<{ point: string; changes: GmailChange[] }>;
   /** A message's HTML with its inline pictures, if it has any. Optional. */
   html?(id: string): Promise<string | null>;
+  /** Where Gmail is now: changes whenever anything happens in the mailbox. Optional. */
+  point?(): Promise<string>;
+  /** The person's own labels; making one; the messages that carry one. Optional. */
+  labels?(): Promise<Array<{ id: string; name: string }>>;
+  createLabel?(name: string): Promise<{ id: string; name: string }>;
+  labelled?(labelId: string): Promise<string[]>;
 }
 
 // --- Gmail ---------------------------------------------------------------------------------------
@@ -154,10 +168,16 @@ export function stripQuoted(text: string): string {
   return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+const namedParts = (part: gmail_v1.Schema$MessagePart): gmail_v1.Schema$MessagePart[] => [...(part.filename ? [part] : []), ...(part.parts ?? []).flatMap(namedParts)];
+const findPart = (part: gmail_v1.Schema$MessagePart, mime: string): gmail_v1.Schema$MessagePart | undefined => (part.mimeType === mime ? part : (part.parts ?? []).map((p) => findPart(p, mime)).find(Boolean));
+
 /** Every part of a message that is a file, in the order attachments are listed and downloaded by. */
 function fileParts(part: gmail_v1.Schema$MessagePart | undefined): gmail_v1.Schema$MessagePart[] {
   if (!part) return [];
-  return [...(part.filename ? [part] : []), ...(part.parts ?? []).flatMap(fileParts)];
+  const files = namedParts(part);
+  // Outlook's calendar invitations come without a file name.
+  const calendar = files.some((f) => /\.ics$/i.test(f.filename ?? '')) ? undefined : findPart(part, 'text/calendar');
+  return calendar && !files.includes(calendar) ? [...files, { ...calendar, filename: 'invite.ics' }] : files;
 }
 
 const attachmentsOf = (payload: gmail_v1.Schema$MessagePart | undefined): NonNullable<RawMail['attachments']> =>
@@ -206,6 +226,10 @@ export function gmailInboxSource(auth: ReturnType<typeof oauthClient> = oauthCli
     modify: (ids, add, remove) => inner.modify!(ids.map(strip), add, remove),
     trash: (ids, on) => inner.trash!(ids.map(strip), on),
     html: (id) => inner.html!(strip(id)),
+    point: () => inner.point!(),
+    labels: () => inner.labels!(),
+    createLabel: (name) => inner.createLabel!(name),
+    labelled: async (id) => (await inner.labelled!(id)).map((m) => prefix + m),
     async changes(since) {
       const r = await inner.changes!(since);
       return { point: r.point, changes: r.changes.map((c) => ({ ...c, id: prefix + c.id })) };
@@ -222,7 +246,42 @@ const ADDED: Record<string, GmailChange['change']> = { UNREAD: 'unread', INBOX: 
 const REMOVED: Record<string, GmailChange['change']> = { UNREAD: 'read', INBOX: 'archived', TRASH: 'untrashed', STARRED: 'unstarred', SPAM: 'not_spam' };
 
 function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
+  let known: { at: number; list: Array<{ id: string; name: string }> } | null = null;
+  const labels = async (fresh = false) => {
+    if (known && !fresh && Date.now() - known.at < 5 * 60_000) return known.list;
+    const { data } = await gmail.users.labels.list({ userId: 'me' });
+    known = { at: Date.now(), list: (data.labels ?? []).filter((l) => l.type === 'user' && l.id && l.name).map((l) => ({ id: l.id!, name: l.name! })) };
+    return known.list;
+  };
+  const isOwnLabel = (id: string) => /^Label_/.test(id);
+  /** Names of the person's own labels among these ids. */
+  const labelNames = async (ids: string[]): Promise<string[]> => {
+    const own = ids.filter(isOwnLabel);
+    if (!own.length) return [];
+    let list = await labels();
+    if (own.some((id) => !list.some((l) => l.id === id))) list = await labels(true);
+    return own.flatMap((id) => list.find((l) => l.id === id)?.name ?? []);
+  };
   return {
+    labels: () => labels(),
+    async createLabel(name) {
+      const { data } = await gmail.users.labels.create({ userId: 'me', requestBody: { name } });
+      known = null;
+      return { id: data.id!, name: data.name ?? name };
+    },
+    async labelled(labelId) {
+      const ids: string[] = [];
+      let pageToken: string | undefined;
+      do {
+        const { data }: { data: gmail_v1.Schema$ListMessagesResponse } = await gmail.users.messages.list({ userId: 'me', labelIds: [labelId], maxResults: 500, pageToken });
+        ids.push(...(data.messages ?? []).map((m) => m.id!));
+        pageToken = data.nextPageToken ?? undefined;
+      } while (pageToken && ids.length < 5000);
+      return ids;
+    },
+    async point() {
+      return String((await gmail.users.getProfile({ userId: 'me' })).data.historyId);
+    },
     async listRecentIds() {
       // Primary tab only: service notifications, newsletters and promotions are not sales conversations.
       // Primary first; the other tabs (promotions, updates…) are listed separately so a burst of
@@ -281,8 +340,14 @@ function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
             if (id && change) changes.push({ id, change });
           };
           for (const h of data.history ?? []) {
-            for (const e of h.labelsAdded ?? []) for (const l of e.labelIds ?? []) note(e.message?.id, ADDED[l]);
-            for (const e of h.labelsRemoved ?? []) for (const l of e.labelIds ?? []) note(e.message?.id, REMOVED[l]);
+            for (const e of h.labelsAdded ?? []) {
+              for (const l of e.labelIds ?? []) note(e.message?.id, ADDED[l]);
+              for (const label of await labelNames(e.labelIds ?? [])) if (e.message?.id) changes.push({ id: e.message.id, change: 'labeled', label });
+            }
+            for (const e of h.labelsRemoved ?? []) {
+              for (const l of e.labelIds ?? []) note(e.message?.id, REMOVED[l]);
+              for (const label of await labelNames(e.labelIds ?? [])) if (e.message?.id) changes.push({ id: e.message.id, change: 'unlabeled', label });
+            }
             for (const e of h.messagesDeleted ?? []) note(e.message?.id, 'trashed');
           }
           point = data.historyId ?? point;
@@ -348,6 +413,8 @@ function gmailSource(gmail: gmail_v1.Gmail): InboxSource {
         automatic: /auto-(replied|generated)/i.test(headers.get('auto-submitted') ?? '') || /^(bulk|list|junk)$/i.test(headers.get('precedence') ?? ''),
         bulkKind: bulkKindOf(msg.labelIds ?? [], headers),
         putAway: !(msg.labelIds ?? []).some((l) => l === 'INBOX' || l === 'UNREAD' || l === 'SENT'),
+        labels: await labelNames(msg.labelIds ?? []),
+        unsubscribe: headers.get('list-unsubscribe') ? { header: headers.get('list-unsubscribe')!, oneClick: /one-click/i.test(headers.get('list-unsubscribe-post') ?? '') } : undefined,
       };
     },
   };
@@ -574,7 +641,7 @@ async function isKnownPerson(email: string): Promise<boolean> {
   return Boolean(await EmailThreadModel.exists({ contactEmail: email, 'messages.direction': 'outbound', closedReason: { $ne: 'spam' }, ...mailboxFilter() }));
 }
 
-export async function processMail(mail: RawMail, opts: { history?: boolean; channel?: 'website' } = {}): Promise<void> {
+export async function processMail(mail: RawMail, opts: { history?: boolean; channel?: 'website'; genuine?: boolean } = {}): Promise<void> {
   const ours = mail.from === mailboxAddress();
   if (ours || mail.internal) {
     await InboundEmailModel.updateOne(
@@ -586,7 +653,7 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
   }
   // Promotions, notifications and spam are kept as "Other mail" (readable in Conversations), never a conversation.
   const bulkKind = mail.bulkKind ?? (mail.bulk ? ('promotion' as const) : undefined);
-  let sorted: { category: MailCategory; reason: string } = opts.channel === 'website' ? { category: 'genuine', reason: '' } : await classifyMail({ from: mail.from, bulkKind });
+  let sorted: { category: MailCategory; reason: string } = opts.channel === 'website' || opts.genuine ? { category: 'genuine', reason: '' } : await classifyMail({ from: mail.from, bulkKind });
   // Group mail often arrives through a mailing list: on a conversation we have written in, it is not a newsletter.
   if (sorted.category !== 'genuine' && bulkKind && (await classifyMail({ from: mail.from })).category === 'genuine') {
     const known = await findThread(mail.gmailThreadId, mail.from, mail.references);
@@ -716,6 +783,7 @@ export async function processMail(mail: RawMail, opts: { history?: boolean; chan
   }
 
   if (!mail.automatic && triage.intent !== 'out_of_office') await stopOtherFollowUps(thread.id, mail.from, lead?.id, now);
+  if (opts.channel !== 'website') await replyIfAway(thread.id, mail, triage.intent).catch((e) => console.error('[inbox] out-of-office reply not sent:', e instanceof Error ? e.message : e));
 
   await logActivity({
     type: 'reply_detected',
@@ -928,6 +996,7 @@ async function handleIds(source: InboxSource, incoming: string[], sent: string[]
     try {
       if (sentSet.has(mail.gmailId) || mail.from === mailboxAddress()) await processSentMail(mail, { history: opts.history });
       else await processMail(mail, { history: opts.history });
+      if (mail.labels?.length) await EmailThreadModel.updateOne({ 'messages.messageId': mail.gmailId }, { $addToSet: { labels: { $each: mail.labels } } });
       processed += 1;
     } catch (error) {
       await fail(mail.gmailId, error, mail);
@@ -989,6 +1058,7 @@ export function setActiveInboxSource(source: InboxSource | null): void {
 // --- Ticker --------------------------------------------------------------------------------------
 
 let timer: NodeJS.Timeout | null = null;
+let quickTimer: NodeJS.Timeout | null = null;
 let polling = false;
 
 /** Runs `fn` when no poll or import step is running, so the same mail is never handled twice at once. */
@@ -1169,6 +1239,7 @@ async function ensureFullHistory(key: string): Promise<void> {
   const box = boxes.get(key);
   if (!box || box.historyChecked) return;
   box.historyChecked = true;
+  await inMailbox(box.ref, () => importLabels(box.source, key)).catch((e) => console.error(`[inbox] ${key}: labels could not be read:`, e instanceof Error ? e.message.split('\n')[0] : e));
   await inMailbox(box.ref, () => refreshRecipients(box.source));
   if (key === sharedMailbox() || !box.ref.since) return;
   const s = await historyImportStatus(key);
@@ -1233,6 +1304,21 @@ async function syncChanges(source: InboxSource, key: string): Promise<void> {
   await setState(stateKey, point);
 }
 
+/** Between polls: asks Gmail (one cheap call) whether anything happened, and reads the mailbox only if so. */
+const QUICK_MS = 10_000;
+async function quickCheck(): Promise<void> {
+  for (const [key, box] of [...boxes]) {
+    if (polling || !box.source.point || !box.caughtUp) continue;
+    try {
+      const seen = await getState<string>(`gmailHistory:${key}`);
+      if (!seen || (await box.source.point()) === seen || polling) continue;
+      await exclusive(() => pollBox(key));
+    } catch {
+      // The regular poll reports what is wrong.
+    }
+  }
+}
+
 /** Right after someone connects their Gmail: read their mailbox now instead of waiting for the next tick. */
 export async function pollMailboxNow(key: string): Promise<void> {
   await syncBoxes();
@@ -1283,11 +1369,13 @@ export function startInboxPoller(): void {
   };
   void tick();
   timer = setInterval(() => void tick(), env.INBOX_POLL_SECONDS * 1000);
+  quickTimer = setInterval(() => void quickCheck(), QUICK_MS);
   console.log(`[inbox] reading ${env.EMAIL_FROM_ADDRESS} and each connected mailbox every ${env.INBOX_POLL_SECONDS}s`);
 }
 
 export function stopInboxPoller(): void {
   if (timer) clearInterval(timer);
-  timer = null;
+  if (quickTimer) clearInterval(quickTimer);
+  timer = quickTimer = null;
   inboxHealth.running = false;
 }

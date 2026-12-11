@@ -7,6 +7,7 @@
  * `draftBody`/`draftType` on the thread document itself; approving it pushes
  * the real message into `messages[]` and clears those fields.
  */
+import { randomUUID } from 'node:crypto';
 import { env } from '../../config/env.js';
 import { repositories } from '../../repositories/index.js';
 import { ApiError } from '../../middleware/errorHandler.js';
@@ -254,6 +255,19 @@ export interface SendOnThreadInput {
    * any AI draft of the real answer are kept; it only records that the holding reply went out.
    */
   holding?: boolean;
+  /** An out-of-office reply: marked as automatic for the other side. */
+  automatic?: boolean;
+}
+
+/** Pictures written into the HTML (a signature's logo) as inline files: mail apps do not show data: pictures. */
+export function embedPictures(html: string): { html: string; files: NonNullable<EmailMessage['attachments']> } {
+  const files: NonNullable<EmailMessage['attachments']> = [];
+  const out = html.replace(/src="data:(image\/(png|jpe?g|gif|webp));base64,([A-Za-z0-9+/=]+)"/gi, (_m, contentType: string, ext: string, data: string) => {
+    const cid = `picture-${files.length + 1}-${randomUUID()}`;
+    files.push({ filename: `picture-${files.length + 1}.${ext}`, contentType, content: Buffer.from(data, 'base64'), cid });
+    return `src="cid:${cid}"`;
+  });
+  return { html: out, files };
 }
 
 /**
@@ -277,9 +291,10 @@ export async function sendOnNewThread(thread: EmailThread, input: SendOnThreadIn
 export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput): Promise<EmailThread> {
   const transport = await getTransportFor(thread.mailbox);
   const addOns = [input.signature, input.forwarded].filter((a): a is MailAddOn => Boolean(a));
-  const html = addOns.length
+  const written = addOns.length
     ? `<div style="font-family:Arial,sans-serif;font-size:14px">${input.html ?? textToHtml(input.body)}${addOns.map((a) => `<br><br>${a.html}`).join('')}</div>`
     : input.html;
+  const { html, files: pictures } = written ? embedPictures(written) : { html: undefined, files: [] };
   const headerIds = thread.messages.map((m) => m.rfcMessageId).filter((id): id is string => Boolean(id));
   const sent = await transport.send({
     to: input.to,
@@ -289,8 +304,9 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
     subject: input.subject,
     text: [input.body, ...addOns.map((a) => a.text)].filter(Boolean).join('\n\n'),
     html,
-    attachments: input.attachments,
+    attachments: pictures.length ? [...(input.attachments ?? []), ...pictures] : input.attachments,
     listUnsubscribe: input.listUnsubscribe,
+    automatic: input.automatic,
     inReplyToMessageId: headerIds.at(-1),
     references: headerIds,
     threadId: transport.name === 'gmail' ? thread.providerThreadId : undefined,

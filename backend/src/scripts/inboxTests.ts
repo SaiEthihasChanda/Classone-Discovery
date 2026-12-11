@@ -719,6 +719,185 @@ export async function runInboxTests(check: Check): Promise<void> {
       await setSignature({ html: '', text: '' });
       assert.equal(await getSignature(), null);
     });
+
+    await check('undo and scheduled send: waits in the outbox, goes out once when due, can be taken back as a draft, a failure stays listed', async () => {
+      const conv = await import('../services/email/conversationService.js');
+      const { sendOrQueue, runOutbox, listOutbox, takeBack, sendNow } = await import('../services/email/outbox.js');
+      const { listDrafts, deleteDraft } = await import('../services/email/mailDrafts.js');
+      const { inMailbox } = await import('../services/email/mailboxContext.js');
+      const who = 'outbox.one@uni.example';
+      mail(who, '[quote_request] Price?', { gmailThreadId: 'gt-outbox' });
+      await pollInbox(source);
+      const { id, draftBody } = (await conv.personDetail(who)).threads[0]!;
+      assert.ok(draftBody);
+      const inQueue = async () => (await conv.needsYouQueue()).some((q) => q.threadId === id);
+      assert.ok(await inQueue());
+      const before = sent.length;
+      const q = (await sendOrQueue({ kind: 'reply', threadId: id, body: 'Here it is' }, { undo: true }, 'me@x')) as any;
+      assert.equal(await runOutbox(), 0, 'not yet');
+      assert.ok(!(await inQueue()), 'no longer needs an answer');
+      await assert.rejects(() => inMailbox({ key: 'someone.else@x.example', address: 'x' }, () => takeBack(q.queued.id)));
+      const back = await takeBack(q.queued.id);
+      assert.equal(back.draft?.key, `reply:${id}`);
+      assert.ok((await listDrafts()).some((d) => d.key === `reply:${id}` && d.text === 'Here it is'));
+      await deleteDraft(`reply:${id}`);
+      assert.ok(await inQueue());
+      assert.equal(sent.length, before);
+
+      const when = new Date(Date.now() + 3_600_000);
+      const p = (await sendOrQueue({ kind: 'reply', threadId: id, body: 'Later' }, { sendAt: when }, 'me@x')) as any;
+      assert.deepEqual((await listOutbox()).map((o) => [o.scheduled, o.status, o.to[0]]), [[true, 'waiting', who]]);
+      await Promise.all([runOutbox(new Date(when.getTime() + 1)), runOutbox(new Date(when.getTime() + 1))]);
+      assert.equal(sent.length, before + 1, 'sent once');
+      assert.equal((await listOutbox()).length, 0);
+      await assert.rejects(() => takeBack(p.queued.id), /sent/);
+      assert.equal((await conv.personDetail(who)).threads[0]!.messages.at(-1)!.sentBy, 'me@x');
+
+      mail(who, '[quote_request] And two?', { gmailThreadId: 'gt-outbox', receivedAt: new Date(Date.now() + 1000) });
+      await pollInbox(source);
+      await sendOrQueue({ kind: 'draft', threadId: id }, { undo: true });
+      await repositories.threads.updateById(id, { draftBody: 'Changed' });
+      await runOutbox(new Date(Date.now() + 20_000));
+      const failed = (await listOutbox())[0]!;
+      assert.equal(failed.status, 'failed');
+      assert.match(failed.error!, /draft changed/);
+      await repositories.threads.updateById(id, { draftBody });
+      await sendNow(failed.id);
+      await takeBack(failed.id);
+      await assert.rejects(() => sendOrQueue({ kind: 'reply', threadId: id, body: 'x' }, { sendAt: new Date(Date.now() - 1) }), /future/);
+    });
+
+    await check('the mailbox as lists: newest first, sent apart, labels from Gmail both ways, spam of one conversation', async () => {
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const { listMail } = await import('../services/email/mailList.js');
+      const { setLabel, importLabels } = await import('../services/email/mailLabels.js');
+      const { actOnThread, applyGmailChanges } = await import('../services/email/mailActions.js');
+      const { setActiveInboxSource } = await import('../services/email/inboxPoller.js');
+      const who = 'list.one@uni.example';
+      const m = mail(who, '[other] Listed mail', { gmailThreadId: 'gt-list1', receivedAt: new Date(Date.now() + 5000), labels: ['Vendors'] });
+      await pollInbox(source);
+      const doc = (await EmailThreadModel.findOne({ providerThreadId: 'gt-list1' }).lean()) as any;
+      const id = String(doc._id);
+      const inbox = await listMail({ box: 'inbox', limit: 5 });
+      assert.equal(inbox.items[0]!.threadId, id);
+      assert.ok(inbox.more && inbox.items[0]!.unread);
+      assert.deepEqual(inbox.items[0]!.labels, ['Vendors']);
+      assert.ok((await listMail({ box: 'inbox', before: inbox.items.at(-1)!.at })).items.every((r) => !inbox.items.some((x) => x.id === r.id)), 'the next page');
+      const out = await listMail({ box: 'sent', q: 'Later' });
+      assert.ok(out.items.some((r) => r.snippet.includes('Later') && !r.unread));
+
+      const calls: unknown[][] = [];
+      const gmail = { listRecentIds: async () => [], get: async () => null, modify: async (...a: unknown[]) => void calls.push(a), labels: async () => [{ id: 'Label_1', name: 'Urgent' }], createLabel: async (name: string) => ({ id: 'Label_2', name }), labelled: async () => [`a@x.example:${m.gmailId}`] };
+      setActiveInboxSource(gmail as never);
+      await setLabel(id, 'urgent', true);
+      assert.deepEqual(calls.at(-1), [[m.gmailId], ['Label_1'], []], 'Gmail\'s own label, whatever the case');
+      await setLabel(id, 'Fresh', true);
+      await setLabel(id, 'Urgent', false);
+      const labels = async () => [...((await EmailThreadModel.findById(id).lean()) as any).labels].sort();
+      assert.deepEqual(await labels(), ['Fresh', 'Vendors']);
+      await applyGmailChanges([{ id: m.gmailId, change: 'unlabeled', label: 'Fresh' }, { id: m.gmailId, change: 'labeled', label: 'Other' }]);
+      assert.deepEqual(await labels(), ['Other', 'Vendors']);
+      await importLabels(gmail as never, 'test-box');
+      assert.deepEqual(await labels(), ['Other', 'Urgent', 'Vendors']);
+      assert.deepEqual((await listMail({ box: 'inbox', label: 'Urgent' })).items.map((r) => r.threadId), [id]);
+
+      await actOnThread(id, 'spam');
+      assert.deepEqual(calls.at(-1), [[m.gmailId], ['SPAM'], ['INBOX']]);
+      assert.ok(!(await listMail({ box: 'all', label: 'Urgent' })).items.length);
+      const rec = (await InboundEmailModel.findOne({ gmailId: m.gmailId }).lean()) as any;
+      assert.equal(rec.category, 'spam');
+      const { keepOther } = await import('../services/email/otherMail.js');
+      await keepOther(String(rec._id));
+      assert.equal((await listMail({ box: 'all', label: 'Urgent' })).items.length, 1, 'and back');
+      mail(who, '[other] Next mail', {});
+      await pollInbox(source);
+      assert.ok(await EmailThreadModel.exists({ contactEmail: who, 'messages.subject': /Next mail/ }), 'the sender is not a spammer');
+      setActiveInboxSource(null);
+    });
+
+    await check('other mail: opened with its files and a way to unsubscribe, moved to the conversations, deleted', async () => {
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const { keepOther, openOther, listOtherMail, trashOther, unsubscribeByMail } = await import('../services/email/otherMail.js');
+      const { setActiveInboxSource } = await import('../services/email/inboxPoller.js');
+      const extra = { bulkKind: 'promotion', bodyText: 'Big sale. Unsubscribe here', unsubscribe: { header: '<mailto:leave@news.example?subject=out>, <https://news.example/u?x=1>', oneClick: true }, attachments: [{ filename: 'a.pdf', size: 9 }] };
+      const one = mail('news@promo.example', '[other] 50% off', extra);
+      const two = mail('news@promo.example', '[other] 60% off', { ...extra, unsubscribe: { header: '<mailto:leave@news.example?subject=out>', oneClick: false } });
+      await pollInbox(source);
+      const idOf = async (g: string) => String(((await InboundEmailModel.findOne({ gmailId: g }).lean()) as any)._id);
+      const trashed: unknown[] = [];
+      setActiveInboxSource({ ...source, trash: async (ids: string[]) => void trashed.push(...ids), modify: async () => {} } as never);
+      const opened = await openOther(await idOf(one.gmailId));
+      assert.deepEqual(opened.attachments, [{ filename: 'a.pdf', size: 9 }]);
+      assert.deepEqual(opened.unsubscribe, { post: 'https://news.example/u?x=1' });
+      await unsubscribeByMail(await idOf(two.gmailId));
+      assert.equal(sent.at(-1)!.to, 'leave@news.example');
+      assert.equal(sent.at(-1)!.subject, 'out');
+      const kept = await keepOther(await idOf(one.gmailId));
+      assert.equal(kept.person, 'news@promo.example');
+      assert.ok(await EmailThreadModel.exists({ _id: kept.threadId, 'messages.messageId': one.gmailId }));
+      await trashOther([await idOf(two.gmailId)]);
+      assert.deepEqual(trashed, [two.gmailId]);
+      const left = await listOtherMail({} as never);
+      assert.ok(!JSON.stringify(left).includes('60% off'));
+      setActiveInboxSource(null);
+    });
+
+    await check('out of office: answers once, marked automatic, never automatic mail or a list; the mail still waits for a person', async () => {
+      const { setVacation } = await import('../services/email/vacation.js');
+      const { mailboxAddress } = await import('../services/email/mailboxContext.js');
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const to = { recipients: { to: [{ email: mailboxAddress() }], cc: [], bcc: [] } };
+      await setVacation({ on: true, html: 'I am <b>away</b>', text: 'I am away' });
+      const got = async (from: string, extra: object) => {
+        const before = sent.length;
+        mail(from, '[product_enquiry] Are you there?', extra as never);
+        await pollInbox(source);
+        return sent.slice(before).filter((m) => /away/.test(JSON.stringify(m))) as any[];
+      };
+      const first = await got('ooo.one@uni.example', { ...to, gmailThreadId: 'gt-ooo' });
+      assert.equal(first.length, 1);
+      assert.equal(first[0].automatic, true);
+      assert.ok(((await EmailThreadModel.findOne({ providerThreadId: 'gt-ooo' }).lean()) as any).awaitingReplySince);
+      assert.equal((await got('ooo.one@uni.example', { ...to, gmailThreadId: 'gt-ooo' })).length, 0, 'once');
+      assert.equal((await got('ooo.two@uni.example', { ...to, automatic: true })).length, 0);
+      assert.equal((await got('ooo.three@uni.example', { recipients: { to: [{ email: 'list@uni.example' }], cc: [], bcc: [] } })).length, 0);
+      await setVacation({ on: true, until: '2020-01-01', html: '', text: 'I am away' });
+      assert.equal((await got('ooo.four@uni.example', to)).length, 0, 'the dates are over');
+      await setVacation({ on: false, html: '', text: '' });
+    });
+
+    await check('calendar invitations: read (Outlook zones, folded lines) and answered to the organiser', async () => {
+      const { describeInvite, replyIcs, answerInvite, getInvite } = await import('../services/email/invites.js');
+      const { setActiveInboxSource } = await import('../services/email/inboxPoller.js');
+      const { mailboxAddress } = await import('../services/email/mailboxContext.js');
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const ics = ['BEGIN:VCALENDAR', 'METHOD:REQUEST', 'BEGIN:VTIMEZONE', 'TZID:India Standard Time', 'END:VTIMEZONE', 'BEGIN:VEVENT', 'UID:abc-1', 'SEQUENCE:2', 'DTSTART;TZID=India Standard Time:20270105T150000', 'DTEND;TZID=India Standard Time:20270105T160000', 'SUMMARY:Demo\\, with a ve', ' ry long title', 'ORGANIZER;CN="Dr. X: lab":mailto:Org@uni.example', `ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:${mailboxAddress()}`, 'BEGIN:VALARM', 'SUMMARY:alarm', 'END:VALARM', 'END:VEVENT', 'END:VCALENDAR'].join('\r\n');
+      const i = describeInvite(ics)!;
+      assert.equal(i.summary, 'Demo, with a very long title');
+      assert.equal(i.start, '2027-01-05T09:30:00.000Z');
+      assert.equal(i.organizer, 'org@uni.example');
+      assert.ok(i.canAnswer);
+      assert.equal(describeInvite('not a calendar'), null);
+      const r = replyIcs(ics, 'me@x.example', 'accepted', new Date('2027-01-01T00:00:00Z'));
+      assert.match(r, /METHOD:REPLY[\s\S]*UID:abc-1\r\nSEQUENCE:2\r\nDTSTART:20270105T093000Z[\s\S]*DTSTAMP:20270101T000000Z\r\nATTENDEE;PARTSTAT=ACCEPTED:mailto:me@x.example/);
+      const m = mail('inv.one@uni.example', '[meeting_request] Invite', { gmailThreadId: 'gt-inv', attachments: [{ filename: 'invite.ics', size: 5 }] });
+      await pollInbox(source);
+      const t = (await EmailThreadModel.findOne({ providerThreadId: 'gt-inv' }).lean()) as any;
+      setActiveInboxSource({ ...source, attachment: async () => ({ filename: 'invite.ics', contentType: 'text/calendar', content: Buffer.from(ics) }) } as never);
+      await answerInvite(String(t._id), m.gmailId, 'declined', 'me@x');
+      const out = sent.at(-1) as any;
+      assert.equal(out.to, 'org@uni.example');
+      assert.match(out.icalEvent.content, /PARTSTAT=DECLINED/);
+      assert.equal((await getInvite(String(t._id), m.gmailId))!.answer, 'declined');
+      setActiveInboxSource(null);
+    });
+
+    await check('a picture in the signature goes out as an inline file', async () => {
+      const { embedPictures } = await import('../services/email/outreachService.js');
+      const { html, files } = embedPictures('<p>Hi</p><img alt="x" src="data:image/png;base64,QUJD">');
+      assert.match(html, /<img alt="x" src="cid:picture-1-/);
+      assert.equal(files[0]!.content.toString(), 'ABC');
+    });
   } finally {
     setTriageFn(null);
     setEmailTransport(null);

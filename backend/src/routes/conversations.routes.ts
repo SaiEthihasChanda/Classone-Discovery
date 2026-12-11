@@ -1,13 +1,12 @@
 /**
  * Conversations — the sales mailbox organised by person (services/email/conversationService.ts).
  */
-import express, { Router } from 'express';
+import express, { Router, type Request } from 'express';
 import { z } from 'zod';
 import { ApiError, asyncHandler } from '../middleware/errorHandler.js';
 import { GeminiHttpError } from '../services/ai/geminiProvider.js';
 import {
   aiDraftForThread,
-  composeMessage,
   conversationSummary,
   listPeople,
   markHandled,
@@ -16,15 +15,15 @@ import {
   setAutoReply,
   personDetail,
   personToLead,
-  replyOnThread,
   setDoNotContact,
   type PeopleFilter,
 } from '../services/email/conversationService.js';
 import { assertOwnThreadId } from '../services/email/conversationService.js';
-import { approveAndSendOutreach, rejectDraft, type SendExtras } from '../services/email/outreachService.js';
+import { rejectDraft } from '../services/email/outreachService.js';
 import { getFollowUpMode, setFollowUpMode } from '../services/email/followUpScheduler.js';
-import { assertSize, dropUploads, fetchAttachment, MAX_MAIL_BYTES, readUploads, saveUpload, type MailFile } from '../services/email/attachments.js';
-import { actOnThread, forwardedBlock, originalHtml, THREAD_ACTIONS } from '../services/email/mailActions.js';
+import { fetchAttachment, MAX_MAIL_BYTES, saveUpload } from '../services/email/attachments.js';
+import { jobSchema, sendOrQueue, whenSchema } from '../services/email/outbox.js';
+import { actOnThread, originalHtml, THREAD_ACTIONS } from '../services/email/mailActions.js';
 import { deleteDraft, getSignature, listDrafts, saveDraft, setSignature } from '../services/email/mailDrafts.js';
 import { ContactModel } from '../models/contact.model.js';
 
@@ -274,9 +273,12 @@ conversationsRouter.put(
         bcc: list,
         replyAll: z.boolean().optional(),
         subject: z.string().max(1000).default(''),
-        html: z.string().max(200_000).default(''),
+        html: z.string().max(600_000).default(''),
         text: z.string().max(200_000).default(''),
         files: z.array(z.object({ id: z.string().uuid(), name: z.string().max(400), size: z.number().min(0) })).max(30).default([]),
+        forward: z
+          .object({ threadId: objectId, messageId: z.string().max(400), files: z.array(z.number().int().min(0)).max(50), subject: z.string().max(1000), preview: z.string().max(2000), attachments: z.array(z.object({ filename: z.string().max(400), size: z.number().optional() })).max(100) })
+          .optional(),
       })
       .parse(req.body ?? {});
     await saveDraft({ ...body, key: draftKey(req.params.key) });
@@ -303,29 +305,22 @@ conversationsRouter.get(
 conversationsRouter.put(
   '/signature',
   asyncHandler(async (req, res) => {
-    const body = z.object({ html: z.string().max(20_000), text: z.string().max(5_000) }).parse(req.body ?? {});
+    const body = z.object({ html: z.string().max(600_000), text: z.string().max(5_000) }).parse(req.body ?? {});
     await setSignature(body);
     res.json({ signature: await getSignature() });
   }),
 );
 
-const addresses = z.array(z.string().trim().email()).max(50);
-const extrasSchema = z.object({ html: z.string().max(200_000).optional(), replyAll: z.boolean().optional(), cc: addresses.optional(), bcc: addresses.optional(), attachments: z.array(z.string().uuid()).max(30).optional() });
-
-/** Runs a send with its uploaded files, which are dropped once it went out. */
-async function withFiles<T>(extras: z.infer<typeof extrasSchema>, send: (e: SendExtras) => Promise<T>, more: MailFile[] = []): Promise<T> {
-  const files = [...more, ...(await readUploads(extras.attachments))];
-  assertSize(files);
-  const result = await send({ replyAll: extras.replyAll, cc: extras.cc, bcc: extras.bcc, html: extras.html, attachments: files.length ? files : undefined, signature: await getSignature() });
-  await dropUploads(extras.attachments);
-  return result;
-}
+/** Sends a mail now, or leaves it in the outbox (`undo` / `sendAt`: services/email/outbox.ts). */
+const send = async (req: Request, job: Record<string, unknown>) => {
+  const body = { ...(req.body ?? {}), ...job };
+  return sendOrQueue(jobSchema.parse(body), whenSchema.parse(body), req.user?.email);
+};
 
 conversationsRouter.post(
   '/threads/:id/reply',
   asyncHandler(async (req, res) => {
-    const body = extrasSchema.extend({ body: z.string().min(1).max(20_000) }).parse(req.body ?? {});
-    res.json(await withFiles(body, (extras) => replyOnThread(threadId(req.params.id), body.body, req.user?.email, extras)));
+    res.json(await send(req, { kind: 'reply', threadId: threadId(req.params.id) }));
   }),
 );
 
@@ -350,8 +345,7 @@ conversationsRouter.post(
   '/threads/:id/send-draft',
   asyncHandler(async (req, res) => {
     await assertOwnThreadId(threadId(req.params.id));
-    const body = extrasSchema.parse(req.body ?? {});
-    res.json(await withFiles(body, (extras) => approveAndSendOutreach(threadId(req.params.id), { sentBy: req.user?.email, ...extras })));
+    res.json(await send(req, { kind: 'draft', threadId: threadId(req.params.id) }));
   }),
 );
 
@@ -366,20 +360,6 @@ conversationsRouter.post(
 conversationsRouter.post(
   '/compose',
   asyncHandler(async (req, res) => {
-    const body = extrasSchema
-      .omit({ replyAll: true })
-      .extend({
-        to: addresses.min(1),
-        subject: z.string().min(1).max(300),
-        /** May be empty when forwarding. */
-        body: z.string().max(100_000),
-        /** Forwarding: files of an existing message to send along. */
-        forward: z.object({ threadId: objectId, messageId: z.string().min(1), files: z.array(z.number().int().min(0)).max(50) }).optional(),
-      })
-      .parse(req.body ?? {});
-    const block = body.forward ? await forwardedBlock(body.forward.threadId, body.forward.messageId) : undefined;
-    const forwarded: MailFile[] = [];
-    for (const i of body.forward?.files ?? []) forwarded.push(await fetchAttachment(body.forward!.threadId, body.forward!.messageId, i));
-    res.status(201).json(await withFiles(body, (extras) => composeMessage({ to: body.to, subject: body.subject, body: body.body, sentBy: req.user?.email, cc: extras.cc, bcc: extras.bcc, html: extras.html, signature: extras.signature, attachments: extras.attachments, forwarded: block }), forwarded));
+    res.status(201).json(await send(req, { kind: 'compose' }));
   }),
 );

@@ -12,13 +12,14 @@ import { ApiError } from '../../middleware/errorHandler.js';
 import { EmailThreadModel } from '../../models/emailThread.model.js';
 import { repositories } from '../../repositories/index.js';
 import type { EmailThread } from '../../types/domain.js';
-import { assertOwnThread } from './conversationService.js';
+import { InboundEmailModel } from '../../models/inboundEmail.model.js';
+import { assertOwnThread, markThreadRead } from './conversationService.js';
 import { currentSource, type GmailChange, type InboxSource } from './inboxPoller.js';
 import { mailboxFilter } from './mailboxContext.js';
 import { textToHtml, type MailAddOn } from './outreachService.js';
 
 export type Folder = 'inbox' | 'archived' | 'snoozed' | 'trash';
-export const THREAD_ACTIONS = ['archive', 'inbox', 'trash', 'restore', 'star', 'unstar', 'unread', 'snooze'] as const;
+export const THREAD_ACTIONS = ['archive', 'inbox', 'trash', 'restore', 'star', 'unstar', 'read', 'unread', 'snooze', 'spam'] as const;
 export type ThreadAction = (typeof THREAD_ACTIONS)[number];
 
 const DRAFT_FIELDS = ['draftType', 'draftSubject', 'draftBody', 'draftModel', 'draftCreatedAt', 'draftIntent'];
@@ -35,7 +36,7 @@ export function folderOf(t: Pick<EmailThread, 'messages' | 'archivedAt' | 'snooz
 }
 
 /** Does it in Gmail first: if Gmail refuses, nothing changes here either. */
-async function inGmail(fn: (source: InboxSource) => Promise<void> | undefined): Promise<void> {
+export async function inGmail(fn: (source: InboxSource) => Promise<void> | undefined): Promise<void> {
   const source = currentSource();
   if (!source) return;
   try {
@@ -83,6 +84,17 @@ export async function actOnThread(threadId: string, action: ThreadAction, until?
       await inGmail((s) => s.modify?.(ids, [], ['STARRED']));
       await update({ $unset: unset('starredAt') });
       return;
+    case 'read':
+      await markThreadRead(threadId);
+      return;
+    case 'spam': {
+      // Only this conversation: the sender's other mail is sorted as before.
+      const theirs = inbound(thread);
+      await inGmail((s) => s.modify?.(theirs, ['SPAM'], ['INBOX']));
+      await update({ $set: { status: 'closed', closedReason: 'spam' }, $unset: unset(...DRAFT_FIELDS, 'awaitingReplySince', 'autoReplyDueAt') });
+      await InboundEmailModel.updateMany({ gmailId: { $in: theirs } }, { $set: { status: 'ignored', category: 'spam', action: 'Marked as spam (this conversation only)' } });
+      return;
+    }
     case 'unread': {
       const theirs = inbound(thread).at(-1);
       if (!theirs) throw new ApiError(400, 'They have not written on this conversation.');
@@ -121,11 +133,14 @@ async function markTrashed(threadId: string, ids: string[], trashed: boolean): P
 
 /** Changes made in Gmail itself (read, archived, starred, deleted, spam), applied to the conversations here. */
 export async function applyGmailChanges(changes: GmailChange[]): Promise<void> {
-  for (const { id, change } of changes) {
+  for (const { id, change, label } of changes) {
     // Mail the app sent is stored under its plain Gmail id; mail read from a personal mailbox under a prefixed one.
     const ids = [id, id.slice(id.lastIndexOf(':') + 1)];
     const doc = await EmailThreadModel.findOne({ $and: [mailboxFilter(), { 'messages.messageId': { $in: ids } }] }).lean();
-    if (!doc) continue;
+    if (!doc) {
+      if (change === 'trashed' || change === 'untrashed') await InboundEmailModel.updateOne({ gmailId: id }, change === 'trashed' ? { $set: { trashedAt: new Date() } } : { $unset: { trashedAt: '' } });
+      continue;
+    }
     const thread = await repositories.threads.findById(String(doc._id));
     const message = thread?.messages.find((m) => ids.includes(m.messageId));
     if (!thread || !message) continue;
@@ -150,6 +165,12 @@ export async function applyGmailChanges(changes: GmailChange[]): Promise<void> {
         break;
       case 'inbox':
         await update({ $unset: unset('archivedAt') });
+        break;
+      case 'labeled':
+        if (label) await update({ $addToSet: { labels: label } });
+        break;
+      case 'unlabeled':
+        if (label) await update({ $pull: { labels: label } });
         break;
       case 'starred':
         await update({ $set: { starredAt: new Date() } });

@@ -62,6 +62,16 @@ export async function readUploads(ids: string[] = []): Promise<MailFile[]> {
   return files;
 }
 
+/** Name and size of uploaded files that are still here. */
+export async function uploadInfo(ids: string[] = []): Promise<Array<{ id: string; name: string; size: number }>> {
+  const out: Array<{ id: string; name: string; size: number }> = [];
+  for (const id of ids) {
+    const [f] = await readUploads([id]).catch(() => []);
+    if (f) out.push({ id, name: f.filename, size: f.content.length });
+  }
+  return out;
+}
+
 export function assertSize(files: MailFile[]): void {
   if (files.reduce((n, f) => n + f.content.length, 0) > MAX_MAIL_BYTES) throw new ApiError(413, 'The attachments are over 25 MB together, more than Gmail can send. Share a link instead.');
 }

@@ -17,6 +17,10 @@ export interface EmailMessage {
   attachments?: Array<{ filename: string; content: Buffer; contentType: string; cid?: string }>;
   /** A List-Unsubscribe header value, e.g. "<mailto:sales@x.com?subject=unsubscribe>" (campaigns). */
   listUnsubscribe?: string;
+  /** An answer to a calendar invitation. */
+  icalEvent?: { method: 'REPLY'; content: string };
+  /** Sent by itself (out of office): marked so other automatic replies do not answer it. */
+  automatic?: boolean;
   /** A note to the team (digest, run finished, test send): tagged so the inbox sync never files it as a conversation. */
   internal?: boolean;
 }

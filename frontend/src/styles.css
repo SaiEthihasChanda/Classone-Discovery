@@ -2848,3 +2848,73 @@ button.file-pill:hover:not(:disabled) { background: var(--accent-soft); color: v
 .draft-row { display: flex; align-items: center; }
 .draft-row .other-mail-head { flex: 1; min-width: 0; }
 .draft-row .other-subject { flex: 1; }
+
+/* Mail: lists, bulk actions, labels */
+.conv-page .row { display: flex; align-items: center; flex-wrap: wrap; }
+.chips-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.foot-row { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; margin-top: 16px; }
+.settings-tabs { margin-bottom: 14px; overflow-x: auto; }
+.label-filter { width: auto; max-width: 180px; padding: 6px 10px; font-size: 13px; }
+.bulk-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-height: 40px; margin-bottom: 4px; padding-left: 14px; }
+.bulk-bar .snooze { width: 96px; font-size: 13px; padding: 4px 6px; }
+.mail-row, .other-mail-line { display: flex; align-items: center; min-width: 0; }
+.mail-row { padding-left: 14px; gap: 2px; color: var(--text-muted); }
+.mail-row + .mail-row { border-top: 1px solid var(--border); }
+.mail-row.unread { color: var(--text); }
+.mail-row.unread .mail-who, .mail-row.unread .mail-subject { font-weight: 650; }
+.mail-row.picked { background: var(--accent-soft); }
+.mail-row:hover { background: var(--surface-alt); }
+.mail-row > input, .other-mail-line > input { flex: none; width: 16px; height: 16px; margin: 0; }
+.other-mail-line > input { margin-left: 14px; }
+.other-mail-line .other-mail-head { flex: 1; min-width: 0; }
+.mail-open { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(110px, 200px) 1fr auto; gap: 12px; align-items: center; padding: 10px 14px 10px 8px; border: 0; background: none; color: inherit; font: inherit; font-size: 14px; text-align: left; cursor: pointer; }
+.mail-who, .mail-what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mail-who { color: var(--text); }
+.mail-subject { color: var(--text); }
+.mail-when { white-space: nowrap; }
+.mail-label { display: inline-block; vertical-align: 1px; margin-right: 4px; padding: 0 7px; border-radius: 6px; background: var(--paper); color: var(--accent); font-size: 11px; font-weight: 500; line-height: 18px; }
+[data-nav]:focus { outline: none; }
+[data-nav]:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; border-radius: var(--radius-xs); }
+@media (max-width: 760px) {
+  .mail-open { grid-template-columns: 1fr auto; gap: 0 10px; }
+  .mail-what { grid-column: 1 / -1; grid-row: 2; }
+}
+
+/* Mail: sending later, undo */
+.send-group { display: inline-flex; align-items: stretch; }
+.send-group .btn { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.send-group .send-later { width: 30px; min-width: 30px; padding: 0; border: 0; border-left: 1px solid rgba(255, 255, 255, 0.35); border-radius: 0 var(--radius-xs) var(--radius-xs) 0; background: var(--accent); color: transparent; appearance: none; cursor: pointer; background-image: linear-gradient(45deg, transparent 50%, #fff 50%), linear-gradient(135deg, #fff 50%, transparent 50%); background-size: 5px 5px; background-position: 11px 55%, 16px 55%; background-repeat: no-repeat; }
+.send-group .send-later option { color: var(--text); background: var(--surface); }
+.send-group .send-later:disabled { opacity: 0.45; }
+.send-pick { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.send-pick input { width: auto; padding: 6px 8px; font-size: 13px; }
+.outbox-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; padding: 10px 14px; border: 1px solid var(--border); border-radius: var(--radius-xs); background: var(--surface); font-size: 13.5px; }
+.outbox-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.outbox-failed { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px; padding: 10px 14px; border-radius: var(--radius-xs); background: var(--danger-bg); color: var(--danger); font-size: 13.5px; }
+.outbox-failed > span { flex: 1 1 240px; overflow-wrap: anywhere; }
+.mail-toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); z-index: 80; display: flex; align-items: center; gap: 16px; max-width: calc(100vw - 32px); padding: 12px 18px; border-radius: 999px; background: var(--text); color: #fff; box-shadow: var(--shadow-lg); font-size: 14px; }
+.mail-toast button { border: 0; background: none; color: #b9c9f5; font: inherit; font-weight: 600; cursor: pointer; padding: 4px; }
+@media (max-width: 760px) {
+  .mail-toast { bottom: calc(92px + env(safe-area-inset-bottom)); }
+}
+
+/* Mail: saved replies, invitations, opened files */
+.rich-tools .rich-saved { width: 124px; margin-left: auto; padding: 3px 6px; border-color: transparent; background: none; color: var(--text-muted); font-size: 13px; }
+.rich-body img { max-width: 100%; height: auto; }
+.invite { display: grid; gap: 3px; margin-top: 10px; padding: 10px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius-xs); background: var(--surface); }
+.invite-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 6px; }
+.keys { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px 20px; margin: 0; font-size: 14px; }
+.keys > div { display: flex; align-items: center; gap: 10px; }
+.keys dt { min-width: 92px; }
+.keys dd { margin: 0; }
+.keys kbd { font-family: var(--mono); font-size: 12px; padding: 2px 7px; border: 1px solid var(--border-strong); border-radius: 6px; background: var(--surface-alt); }
+.preview { position: fixed; inset: 0; z-index: 90; display: flex; flex-direction: column; background: rgba(20, 24, 38, 0.92); padding-top: env(safe-area-inset-top); }
+.preview-bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; color: #fff; }
+.preview-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.preview-body { flex: 1; min-height: 0; overflow: auto; padding: 0 12px 24px; text-align: center; }
+.preview-body > img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.preview-body > pre { max-width: 900px; margin: 0 auto; padding: 16px; background: #fff; border-radius: var(--radius-xs); white-space: pre-wrap; overflow-wrap: anywhere; text-align: left; font-size: 13px; }
+.pdf { max-width: 900px; margin: 0 auto; }
+.pdf-pages { width: 100%; }
+.pdf-pages canvas { display: block; width: 100%; height: auto; margin-bottom: 10px; background: #fff; }
+.preview-note { color: #fff; font-size: 14px; }

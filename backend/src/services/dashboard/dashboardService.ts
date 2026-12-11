@@ -30,7 +30,7 @@ type Thread = { _id: unknown; leadId?: string; status: string; awaitingReplySinc
 /** What kind of send a message was, for the "emails sent" breakdown. */
 function sendKind(m: Msg): 'campaign' | 'automatic' | 'ai' | 'manual' {
   if (m.type === 'campaign') return 'campaign';
-  if (m.sentBy === 'auto-reply' || m.sentBy === 'auto-followup') return 'automatic';
+  if (m.sentBy === 'auto-reply' || m.sentBy === 'auto-ooo' || m.sentBy === 'auto-followup') return 'automatic';
   if (m.draftedBy === 'ai') return 'ai';
   return 'manual';
 }

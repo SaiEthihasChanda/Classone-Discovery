@@ -9,11 +9,13 @@
 import { InboundEmailModel } from '../../models/inboundEmail.model.js';
 import { EmailThreadModel } from '../../models/emailThread.model.js';
 import { ContactModel } from '../../models/contact.model.js';
-import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
+import { ApiError } from '../../middleware/errorHandler.js';
 import { escapeRegex } from '../../utils/regex.js';
 import { OTHER_CATEGORIES, teachSender, type MailCategory } from './mailClassifier.js';
-import { inMailbox, mailboxFilter, sharedMailbox } from './mailboxContext.js';
-import { processMail } from './inboxPoller.js';
+import { inMailboxOf, mailboxFilter, mailboxKey, sharedMailbox } from './mailboxContext.js';
+import { attachmentFromMailbox, currentSource, processMail, type RawMail } from './inboxPoller.js';
+import { inGmail } from './mailActions.js';
+import { getTransportFor } from './transports/index.js';
 import { personToLead } from './conversationService.js';
 
 export type Scope = 'sender' | 'domain';
@@ -37,7 +39,7 @@ export interface OtherMailItem {
 
 /** The signed-in person's other mail, newest first; `before` pages back. */
 export async function listOtherMail(opts: { category?: MailCategory; q?: string; before?: Date; limit?: number } = {}): Promise<{ items: OtherMailItem[]; counts: Record<string, number> }> {
-  const base = { ...mailboxFilter(), direction: 'inbound', category: { $in: OTHER_CATEGORIES } };
+  const base = { ...mailboxFilter(), direction: 'inbound', category: { $in: OTHER_CATEGORIES }, trashedAt: { $exists: false } };
   const find: Record<string, unknown> = { ...base };
   if (opts.category) find.category = opts.category;
   if (opts.before) find.receivedAt = { $lt: opts.before };
@@ -91,18 +93,10 @@ export async function markGenuine(address: string, scope: Scope, by?: string): P
   const rx = senderRegex(address, scope);
   await EmailThreadModel.updateMany({ $or: [{ contactEmail: rx }, { leadEmailSnapshot: rx }], closedReason: 'spam' }, { $set: { status: 'replied' }, $unset: { closedReason: '' } });
   const docs = (await InboundEmailModel.find({ direction: 'inbound', from: rx, category: { $in: OTHER_CATEGORIES } }).sort({ receivedAt: 1 }).lean()) as any[];
-  const accounts = new Map(((await MailboxAccountModel.find({}, { email: 1, gmailAddress: 1 }).lean()) as any[]).map((a) => [a.email, a.gmailAddress as string]));
-  const addr = (list?: string[]) => (list ?? []).map((email) => ({ email }));
   let restored = 0;
   for (const d of docs) {
-    const key = d.mailbox ?? sharedMailbox();
     await InboundEmailModel.deleteOne({ _id: d._id });
-    await inMailbox({ key, address: accounts.get(key) ?? sharedMailbox() }, () =>
-      processMail(
-        { gmailId: d.gmailId, gmailThreadId: d.gmailThreadId, rfcMessageId: d.rfcMessageId, from: d.from, fromName: d.fromName, recipients: { to: addr(d.to), cc: addr(d.cc), bcc: addr(d.bcc) }, subject: d.subject ?? '', bodyText: d.bodyText ?? '', receivedAt: new Date(d.receivedAt), unread: false },
-        { history: true },
-      ),
-    );
+    await inMailboxOf(d.mailbox ?? sharedMailbox(), () => processMail(rawOf(d), { history: true }));
     restored += 1;
   }
   return { pattern, restored };
@@ -138,6 +132,89 @@ export async function listMailProspects(q = '', limit = 200): Promise<{ items: P
     })),
     total,
   };
+}
+
+/** The mail as it was read, from its record. */
+function rawOf(d: any): RawMail {
+  const addr = (list?: string[]) => (list ?? []).map((email) => ({ email }));
+  return { gmailId: d.gmailId, gmailThreadId: d.gmailThreadId, rfcMessageId: d.rfcMessageId, from: d.from, fromName: d.fromName, recipients: { to: addr(d.to), cc: addr(d.cc), bcc: addr(d.bcc) }, subject: d.subject ?? '', bodyText: d.bodyText ?? '', receivedAt: new Date(d.receivedAt), unread: false };
+}
+
+// --- One other mail --------------------------------------------------------------------------------
+
+async function ownOther(id: string): Promise<any> {
+  const doc = await InboundEmailModel.findOne({ $and: [{ _id: id, category: { $in: OTHER_CATEGORIES } }, mailboxFilter()] }).lean();
+  if (!doc) throw ApiError.notFound('Mail');
+  return doc;
+}
+
+/** How to leave a mailing list: a one-click address, a page to open, or a mail to send. */
+function unsubscribeWays(u: RawMail['unsubscribe']): { post?: string; link?: string; mail?: { to: string; subject: string; body: string } } | undefined {
+  if (!u) return undefined;
+  const urls = [...u.header.matchAll(/<([^>]+)>/g)].map((m) => m[1]!.trim());
+  const link = urls.find((x) => /^https:\/\//i.test(x));
+  const to = /^mailto:([^?]+)(?:\?(.*))?$/i.exec(urls.find((x) => /^mailto:/i.test(x)) ?? '');
+  const query = new URLSearchParams(to?.[2] ?? '');
+  const email = to ? decodeURIComponent(to[1]!).trim().toLowerCase() : '';
+  const mail = /^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(email) ? { to: email, subject: (query.get('subject') ?? 'unsubscribe').slice(0, 300), body: (query.get('body') ?? 'unsubscribe').slice(0, 1000) } : undefined;
+  if (link) return u.oneClick ? { post: link } : { link };
+  return mail ? { mail } : undefined;
+}
+
+/** A mail of the other kind, opened: its formatting, its files, and how to unsubscribe. Read from Gmail. */
+export async function openOther(id: string) {
+  const d = await ownOther(id);
+  const source = currentSource();
+  const [html, raw] = await Promise.all([source?.html?.(d.gmailId).catch(() => null) ?? null, source?.get(d.gmailId).catch(() => null) ?? null]);
+  return {
+    html,
+    attachments: (raw?.attachments ?? []).map((a) => ({ filename: a.filename, size: a.size })),
+    to: d.to ?? [],
+    // Unsubscribing from spam only tells the sender the address is read.
+    unsubscribe: d.category === 'spam' ? undefined : unsubscribeWays(raw?.unsubscribe),
+  };
+}
+
+export async function otherAttachment(id: string, index: number) {
+  const d = await ownOther(id);
+  const listed = (await currentSource()?.get(d.gmailId))?.attachments?.[index];
+  const file = listed && (await attachmentFromMailbox(d.gmailId, index, listed.filename));
+  if (!file) throw ApiError.notFound('Attachment');
+  return file;
+}
+
+/** Unsubscribes by mail (a one-click address is called by the page itself). */
+export async function unsubscribeByMail(id: string): Promise<void> {
+  const d = await ownOther(id);
+  const way = unsubscribeWays((await currentSource()?.get(d.gmailId))?.unsubscribe);
+  if (!way?.mail) throw new ApiError(400, 'This mail cannot be unsubscribed from by mail.');
+  await (await getTransportFor(mailboxKey())).send({ to: way.mail.to, subject: way.mail.subject, text: way.mail.body });
+}
+
+/** Brings one mail into the conversations; the sender's other mail is sorted as before. Returns where it is now. */
+export async function keepOther(id: string): Promise<{ person: string; threadId: string }> {
+  const d = await ownOther(id);
+  if (d.category === 'spam') await currentSource()?.modify?.([d.gmailId], ['INBOX'], ['SPAM']).catch(() => {});
+  let thread = await EmailThreadModel.findOne({ $and: [mailboxFilter(), { 'messages.messageId': d.gmailId }] }, { _id: 1 }).lean();
+  if (thread) {
+    await EmailThreadModel.updateOne({ _id: thread._id }, { $set: { status: 'replied' }, $unset: { closedReason: '' } });
+    await InboundEmailModel.updateMany({ threadId: String(thread._id), direction: 'inbound' }, { $set: { status: 'processed', action: 'Not spam' }, $unset: { category: '' } });
+  } else {
+    await InboundEmailModel.deleteOne({ _id: d._id });
+    const files = (await currentSource()?.get(d.gmailId).catch(() => null))?.attachments;
+    await processMail({ ...rawOf(d), attachments: files }, { history: true, genuine: true });
+    thread = await EmailThreadModel.findOne({ $and: [mailboxFilter(), { 'messages.messageId': d.gmailId }] }, { _id: 1 }).lean();
+    if (!thread) throw new ApiError(500, 'It could not be moved.');
+  }
+  return { person: d.from, threadId: String(thread._id) };
+}
+
+/** Moves other mail to Gmail's Trash. */
+export async function trashOther(ids: string[]): Promise<void> {
+  const docs = (await InboundEmailModel.find({ $and: [{ _id: { $in: ids }, category: { $in: OTHER_CATEGORIES } }, mailboxFilter()] }, { gmailId: 1 }).lean()) as Array<{ gmailId: string }>;
+  const gmailIds = docs.map((d) => d.gmailId);
+  await inGmail((s) => s.trash?.(gmailIds, true));
+  await InboundEmailModel.updateMany({ gmailId: { $in: gmailIds } }, { $set: { trashedAt: new Date() } });
 }
 
 /** Add to the CRM (a lead waiting for approval) or dismiss. */

@@ -8,22 +8,27 @@
  * Person page (?person=email): who they are, and one timeline of every email with them,
  * grouped by topic, newest topic first — each topic with its own reply box.
  *
- * Nothing is sent without a click on Send. Live: refreshes every 15 s (the server reads the
- * inbox every minute).
+ * Nothing is sent without a click on Send. Live: refreshes every 10 s, and the server looks for new
+ * mail as often.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { api } from '../../api/client';
+import { api, type SendWhen } from '../../api/client';
 import { LeadVisitButtons } from '../visits/LeadVisits';
 import { useAuth } from '../../auth/AuthProvider';
 import { ErrorBanner, Loading, ScorePill, StatusBadge, relativeTime, shortInstitute } from '../../components/common';
 import { Icon, Modal, Segmented } from '../../components/ui';
 import { AnimatePresence, cardMotion, motion } from '../../components/motion';
-import { saveFile } from '../../lib/saveFile';
 import { EMPTY, formatted, fromText, Linked, MailBody, RichEditor, type RichValue } from './richText';
-import { DraftsList, SignatureModal, ThreadActions, useDraftSaver } from './mailTools';
+import { FilePills } from './filePreview';
+import { InviteCard } from './inviteCard';
+import { MailProvider, OutboxRows, ScheduledList, SendButton, useMail } from './mailContext';
+import { MailList, OtherMailList } from './mailLists';
+import { MailSettings, type SettingsTab } from './mailSettings';
+import { DraftsList, LabelTags, ThreadActions, useDraftSaver } from './mailTools';
+import { useShortcuts } from './shortcuts';
 import { AddressField, allValid, DropZone, fileSize, MailExtras, useMailExtras } from './mailExtras';
-import type { CheckInSettings, EmailThread, MailboxImport, OtherMail, OtherMailCategory, Person, PersonDetail, SavedDraft } from '../../types';
+import type { CheckInSettings, EmailThread, MailBox, MailboxImport, OutboxItem, PeopleFilter, Person, PersonDetail, SavedDraft } from '../../types';
 
 type QueueItem = Awaited<ReturnType<typeof api.needsYou>>['items'][number];
 
@@ -75,49 +80,75 @@ export function ConversationsPage() {
   const selected = params.get('person');
   const [tick, setTick] = useState(0);
   const [composing, setComposing] = useState<{ draft?: SavedDraft } | null>(null);
-  const [signature, setSignature] = useState(false);
+  const [settings, setSettings] = useState<SettingsTab | null>(null);
+  // Changes when an undone reply has to show up again in the person page's reply box.
+  const [nonce, setNonce] = useState(0);
+  const refresh = () => setTick((n) => n + 1);
+  useShortcuts();
 
-  const go = (email: string | null) => {
+  const go = (email: string | null, topic?: string) => {
     const next = new URLSearchParams(params);
     if (email) next.set('person', email);
     else next.delete('person');
+    if (topic) next.set('topic', topic);
+    else next.delete('topic');
     setParams(next);
     window.scrollTo({ top: 0 });
   };
 
   useEffect(() => {
-    const t = setInterval(() => setTick((n) => n + 1), 15_000);
-    return () => clearInterval(t);
+    const look = () => {
+      if (!document.hidden) refresh();
+    };
+    const t = setInterval(look, 10_000);
+    document.addEventListener('visibilitychange', look);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener('visibilitychange', look);
+    };
   }, []);
+
+  /** A mail was taken back: show what it became. */
+  const taken = (r: { draft: SavedDraft | null; threadId?: string }, was?: OutboxItem) => {
+    refresh();
+    if (!r.threadId) {
+      if (r.draft) setComposing({ draft: r.draft });
+    } else if (selected) setNonce((n) => n + 1);
+    // Just undone on the overview, it is back on its card; an older one is opened.
+    else if (was && (was.scheduled || was.status === 'failed') && was.to[0]) go(was.to[0], r.threadId);
+  };
 
   return (
     <div className="conv-page">
-      {selected ? (
-        <PersonPage key={selected} email={selected} tick={tick} onBack={() => go(null)} onChanged={() => setTick((n) => n + 1)} />
-      ) : (
-        <>
-          <div className="page-header" style={{ marginBottom: 18 }}>
-            <div>
-              <h1>Conversations</h1>
-              <p>Everyone the sales mailbox is talking to — and who is waiting on you.</p>
+      <MailProvider tick={tick} refresh={refresh} onTaken={taken}>
+        {selected ? (
+          <PersonPage key={`${selected}:${nonce}`} email={selected} topic={params.get('topic')} tick={tick} onBack={() => go(null)} onChanged={refresh} />
+        ) : (
+          <>
+            <div className="page-header" style={{ marginBottom: 18 }}>
+              <div>
+                <h1>Conversations</h1>
+                <p>Everyone the sales mailbox is talking to — and who is waiting on you.</p>
+              </div>
+              <div className="row" style={{ gap: 12 }}>
+                <CheckInSwitch />
+                <FollowUpSwitch />
+                <button className="btn" onClick={() => setSettings('signature')} title="Signature, saved replies, out of office, shortcuts">
+                  Mail settings
+                </button>
+                <button className="btn btn-primary" data-key="compose" onClick={() => setComposing({})}>
+                  <Icon name="plus" size={16} /> New message
+                </button>
+              </div>
             </div>
-            <div className="row" style={{ gap: 12 }}>
-              <CheckInSwitch />
-              <FollowUpSwitch />
-              <button className="btn" onClick={() => setSignature(true)}>
-                Signature
-              </button>
-              <button className="btn btn-primary" onClick={() => setComposing({})}>
-                <Icon name="plus" size={16} /> New message
-              </button>
-            </div>
-          </div>
-          <NeedsYou tick={tick} onOpen={go} onChanged={() => setTick((n) => n + 1)} />
-          <Everyone tick={tick} onOpen={go} onDraft={(draft) => (draft.person ? go(draft.person) : setComposing({ draft }))} />
-        </>
-      )}
-      {composing && <ComposeModal draft={composing.draft} onClose={() => (setComposing(null), setTick((n) => n + 1))} onSent={(email) => (setComposing(null), setTick((n) => n + 1), go(email))} />}
-      {signature && <SignatureModal onClose={() => setSignature(false)} />}
+            <NeedsYou tick={tick} onOpen={go} onChanged={refresh} />
+            <Everyone tick={tick} onOpen={go} onDraft={(draft) => (draft.person ? go(draft.person, draft.threadId) : setComposing({ draft }))} />
+          </>
+        )}
+        <button hidden data-key="help" onClick={() => setSettings('keys')} />
+        {composing && <ComposeModal draft={composing.draft} onClose={() => (setComposing(null), refresh())} />}
+        {settings && <MailSettings tab={settings} onClose={() => setSettings(null)} />}
+      </MailProvider>
     </div>
   );
 }
@@ -196,7 +227,7 @@ function FollowUpSwitch() {
 
 // --- Needs you: one card at a time ------------------------------------------------------------------
 
-function NeedsYou({ tick, onOpen, onChanged }: { tick: number; onOpen: (email: string) => void; onChanged: () => void }) {
+function NeedsYou({ tick, onOpen, onChanged }: { tick: number; onOpen: (email: string, topic?: string) => void; onChanged: () => void }) {
   const [items, setItems] = useState<QueueItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [index, setIndex] = useState(0);
@@ -258,7 +289,7 @@ function NeedsYou({ tick, onOpen, onChanged }: { tick: number; onOpen: (email: s
         </div>
       )}
       <AnimatePresence mode="popLayout" initial={false}>
-        {current && <QueueCard key={current.threadId} item={current} onDone={() => finish(current.threadId)} onOpen={() => onOpen(current.person.email)} />}
+        {current && <QueueCard key={current.threadId} item={current} onDone={() => finish(current.threadId)} onOpen={() => onOpen(current.person.email, current.threadId)} />}
       </AnimatePresence>
     </section>
   );
@@ -266,6 +297,7 @@ function NeedsYou({ tick, onOpen, onChanged }: { tick: number; onOpen: (email: s
 
 function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => void; onOpen: () => void }) {
   const { can } = useAuth();
+  const { queued } = useMail();
   const started = item.savedDraft;
   const [editing, setEditing] = useState(Boolean(started));
   const [text, setText] = useState<RichValue>(started ? { html: started.html, text: started.text } : EMPTY);
@@ -282,7 +314,6 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
     setError(null);
     try {
       await fn();
-      if (kind === 'send') await saver.forget();
       onDone();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Something went wrong');
@@ -290,6 +321,12 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
       setBusy(null);
     }
   };
+  const send = (w: SendWhen) =>
+    void run('send', async () => {
+      const q = editing ? await api.replyOnConversation(item.threadId, text.text, { ...extras.payload(), ...formatted(text), ...w }) : await api.sendWaitingDraft(item.threadId, { ...extras.payload(), ...w });
+      await saver.forget();
+      queued(q, w);
+    });
   const writeWithAi = async () => {
     setBusy('ai');
     setError(null);
@@ -306,7 +343,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
   const long = body.length > 420;
 
   return (
-    <motion.article {...cardMotion} className={`queue-card${item.overdue ? ' late' : ''}`}>
+    <motion.article {...cardMotion} data-nav tabIndex={-1} className={`queue-card${item.overdue ? ' late' : ''}`}>
       <header className="queue-who">
         <Avatar name={item.person.name} email={item.person.email} size={44} />
         <div style={{ minWidth: 0, flex: 1 }}>
@@ -374,17 +411,9 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
 
       {can('sales') && (
         <footer className="queue-actions">
-          {editing ? (
-            <button className="btn btn-primary" disabled={!text.text.trim() || busy !== null || extras.blocked} onClick={() => void run('send', () => api.replyOnConversation(item.threadId, text.text, { ...extras.payload(), ...formatted(text) }))}>
-              {busy === 'send' ? 'Sending…' : 'Send'}
-            </button>
-          ) : item.draft ? (
-            <button className="btn btn-primary" disabled={busy !== null || extras.blocked} onClick={() => void run('send', () => api.sendWaitingDraft(item.threadId, extras.payload()))}>
-              {busy === 'send' ? 'Sending…' : 'Send'}
-            </button>
-          ) : null}
+          {(editing || item.draft) && <SendButton busy={busy === 'send'} disabled={busy !== null || extras.blocked || (editing && !text.text.trim())} onSend={send} />}
           {!editing && (
-            <button className="btn" disabled={busy !== null} onClick={() => (item.draft ? (setText(fromText(item.draft.body)), setEditing(true)) : void writeWithAi())}>
+            <button className="btn" data-key="reply" disabled={busy !== null} onClick={() => (item.draft ? (setText(fromText(item.draft.body)), setEditing(true)) : void writeWithAi())}>
               {item.draft ? 'Edit' : busy === 'ai' ? 'Writing…' : '✦ Write with AI'}
             </button>
           )}
@@ -395,7 +424,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
           )}
           {editing && saver.savedAt && <span className="muted small">Draft saved</span>}
           <span style={{ flex: 1 }} />
-          <ThreadActions thread={{ id: item.threadId }} onDone={(a) => a !== 'star' && onDone()} onError={setError} />
+          <ThreadActions thread={{ id: item.threadId }} onDone={(a) => a !== 'star' && a !== 'label' && onDone()} onError={setError} />
           {item.kind === 'reply' ? (
             <button className="btn btn-ghost" disabled={busy !== null} onClick={() => void run('handled', () => api.markConversationHandled(item.threadId))}>
               No reply needed
@@ -405,7 +434,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
               {item.draft?.type === 'check_in' ? "Don't check in" : item.draft?.type === 'grant_note' ? "Don't send" : "Don't follow up"}
             </button>
           )}
-          <button className="btn btn-ghost" onClick={onOpen}>
+          <button className="btn btn-ghost" data-key="open" onClick={onOpen}>
             Open {firstName(item.person.name)} →
           </button>
         </footer>
@@ -429,23 +458,49 @@ function Others({ of }: { of: { others?: string[]; othersCount?: number } }) {
 
 // --- Everyone: person cards -------------------------------------------------------------------------
 
-const FOLDERS = { all: 'All', leads: 'Leads', new: 'Not in CRM', starred: 'Starred', snoozed: 'Snoozed', drafts: 'Drafts', archived: 'Archived', trash: 'Trash', other: 'Other mail' } as const;
+const FOLDERS = { all: 'All', leads: 'Leads', new: 'Not in CRM', starred: 'Starred', sent: 'Sent', snoozed: 'Snoozed', drafts: 'Drafts', scheduled: 'Scheduled', archived: 'Archived', trash: 'Trash', other: 'Other mail' } as const;
+type Folder = keyof typeof FOLDERS;
+/** The ones that can be shown as a plain list of mail. */
+const LISTS: Partial<Record<Folder, MailBox>> = { all: 'inbox', starred: 'starred', sent: 'sent', snoozed: 'snoozed', archived: 'archived', trash: 'trash' };
+const VIEW_KEY = 'conversations.view';
+const savedView = (): 'people' | 'list' => {
+  try {
+    return localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'people';
+  } catch {
+    return 'people';
+  }
+};
 
-function Everyone({ tick, onOpen, onDraft }: { tick: number; onOpen: (email: string) => void; onDraft: (d: SavedDraft) => void }) {
-  const [filter, setFilter] = useState<keyof typeof FOLDERS>('all');
+function Everyone({ tick, onOpen, onDraft }: { tick: number; onOpen: (email: string, topic?: string) => void; onDraft: (d: SavedDraft) => void }) {
+  const { outbox, labels } = useMail();
+  const [filter, setFilter] = useState<Folder>('all');
+  const [view, setView] = useState(savedView);
+  const [label, setLabel] = useState('');
   const [shown, setShown] = useState(60);
   const [total, setTotal] = useState(0);
   const [q, setQ] = useState('');
   const [people, setPeople] = useState<Person[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
+  const changeView = (v: 'people' | 'list') => {
+    setView(v);
+    try {
+      localStorage.setItem(VIEW_KEY, v);
+    } catch {
+      // private window: it is people again next time
+    }
+  };
+  // A label is on conversations, so it shows as a list.
+  const box: MailBox | undefined = filter === 'sent' || view === 'list' || label ? (LISTS[filter] ?? (label ? 'all' : undefined)) : undefined;
+  const special = filter === 'other' || filter === 'drafts' || filter === 'scheduled';
+
   useEffect(() => {
-    if (filter === 'other' || filter === 'drafts') return;
+    if (special || box || filter === 'sent') return;
     let alive = true;
     const t = setTimeout(
       () =>
         api
-          .people(filter, q, shown)
+          .people(filter as PeopleFilter, q, shown)
           .then((r) => alive && (setPeople(r.items), setTotal(r.total), setError(null)))
           .catch((e) => alive && setError(e instanceof Error ? e.message : 'Could not load')),
       q ? 250 : 0,
@@ -454,33 +509,53 @@ function Everyone({ tick, onOpen, onDraft }: { tick: number; onOpen: (email: str
       alive = false;
       clearTimeout(t);
     };
-  }, [filter, q, tick, shown]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filter, q, tick, shown, box]);
 
   return (
     <section className="everyone">
       <div className="everyone-head">
-        <h2>Everyone</h2>
-        <div className="row" style={{ gap: 6 }}>
-          {(Object.keys(FOLDERS) as Array<keyof typeof FOLDERS>).map((f) => (
+        <h2>{box ? 'Mail' : 'Everyone'}</h2>
+        <div className="chips-row">
+          {(Object.keys(FOLDERS) as Folder[]).filter((f) => f !== 'scheduled' || f === filter || outbox.some((o) => o.scheduled)).map((f) => (
             <button key={f} className={`chip${filter === f ? ' active' : ''}`} onClick={() => (setFilter(f), setShown(60), setPeople(null))} title={f === 'other' ? 'Promotions, service notifications and spam — kept out of the conversations' : undefined}>
               {FOLDERS[f]}
             </button>
           ))}
         </div>
+        {labels.length > 0 && !special && (
+          <select className="label-filter" value={label} onChange={(e) => setLabel(e.target.value)} aria-label="Label">
+            <option value="">Any label</option>
+            {labels.map((l) => (
+              <option key={l}>{l}</option>
+            ))}
+          </select>
+        )}
+        {!special && !label && filter !== 'sent' && LISTS[filter] && (
+          <Segmented
+            label="Show as"
+            items={[
+              { key: 'people', label: 'People' },
+              { key: 'list', label: 'List' },
+            ]}
+            value={view}
+            onChange={changeView}
+          />
+        )}
         <div className="conv-search" style={{ margin: 0, flex: '0 1 280px' }}>
           <Icon name="search" size={16} />
-          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder={filter === 'other' ? 'Search senders and subjects' : 'Search people and mail'} />
+          <input data-key="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder={filter === 'other' ? 'Search senders and subjects' : 'Search people and mail'} />
         </div>
       </div>
       <HistoryImportNote tick={tick} />
-      {filter === 'other' ? <OtherMailList q={q} tick={tick} /> : filter === 'drafts' ? <DraftsList tick={tick} onOpen={onDraft} /> : <>
+      {filter === 'other' ? <OtherMailList q={q} tick={tick} onOpen={onOpen} /> : filter === 'drafts' ? <DraftsList tick={tick} onOpen={onDraft} /> : filter === 'scheduled' ? <ScheduledList /> : box ? <MailList box={box} q={q} label={label} tick={tick} onOpen={onOpen} /> : <>
       {error && <ErrorBanner message={error} />}
       {!people && !error && <Loading />}
       {people?.length === 0 && <p className="muted">{q ? 'Nobody matches.' : filter !== 'all' ? 'Nothing here.' : 'No mail yet.'}</p>}
       <div className="people-grid">
         <AnimatePresence mode="popLayout" initial={false}>
           {people?.map((p) => (
-            <motion.button key={p.email} {...cardMotion} className={`person-card${p.overdue ? ' late' : p.needsReply ? ' waiting' : ''}`} onClick={() => onOpen(p.email)}>
+            <motion.button key={p.email} {...cardMotion} data-nav className={`person-card${p.overdue ? ' late' : p.needsReply ? ' waiting' : ''}`} onClick={() => onOpen(p.email)}>
               <div className="person-card-top">
                 <Avatar name={p.name} email={p.email} size={42} />
                 <div style={{ minWidth: 0 }}>
@@ -544,109 +619,6 @@ function HistoryImportNote({ tick }: { tick: number }) {
   );
 }
 
-const CATEGORY_LABEL: Record<OtherMailCategory, string> = { promotion: 'Promotion', notification: 'Notification', spam: 'Spam' };
-
-/** Promotions, notifications and spam: readable, never a conversation. "Not spam" teaches the sorter. */
-function OtherMailList({ q, tick }: { q: string; tick: number }) {
-  const { can } = useAuth();
-  const [category, setCategory] = useState<OtherMailCategory | ''>('');
-  const [items, setItems] = useState<OtherMail[] | null>(null);
-  const [counts, setCounts] = useState<Partial<Record<OtherMailCategory, number>>>({});
-  const [more, setMore] = useState(false);
-  const [open, setOpen] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [reload, setReload] = useState(0);
-
-  useEffect(() => {
-    let alive = true;
-    const t = setTimeout(() => {
-      api
-        .otherMail({ category: category || undefined, q })
-        .then((r) => alive && (setItems(r.items), setCounts(r.counts), setMore(r.items.length === 50), setError(null)))
-        .catch((e) => alive && setError(e instanceof Error ? e.message : 'Could not load'));
-    }, q ? 250 : 0);
-    return () => {
-      alive = false;
-      clearTimeout(t);
-    };
-  }, [category, q, tick, reload]);
-
-  const loadMore = async () => {
-    const last = items?.at(-1);
-    if (!last) return;
-    const r = await api.otherMail({ category: category || undefined, q, before: last.receivedAt });
-    setItems((cur) => [...(cur ?? []), ...r.items]);
-    setMore(r.items.length === 50);
-  };
-
-  const notSpam = async (m: OtherMail, scope: 'sender' | 'domain') => {
-    setBusy(true);
-    try {
-      await api.markSender(m.from, 'genuine', scope);
-      setReload((n) => n + 1);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not save');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const total = (counts.promotion ?? 0) + (counts.notification ?? 0) + (counts.spam ?? 0);
-  return (
-    <div className="other-mail">
-      <div className="row" style={{ gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-        <button className={`chip${category === '' ? ' active' : ''}`} onClick={() => setCategory('')}>Everything · {total}</button>
-        {(['promotion', 'notification', 'spam'] as const).map((c) => (
-          <button key={c} className={`chip${category === c ? ' active' : ''}`} onClick={() => setCategory(c)}>
-            {CATEGORY_LABEL[c]}s · {counts[c] ?? 0}
-          </button>
-        ))}
-      </div>
-      {error && <ErrorBanner message={error} />}
-      {!items && !error && <Loading />}
-      {items?.length === 0 && <p className="muted">{q ? 'Nothing matches.' : 'No other mail.'}</p>}
-      <ul className="other-mail-list">
-        {items?.map((m) => (
-          <li key={m.id} className={`other-mail-row${open === m.id ? ' open' : ''}`}>
-            <button className="other-mail-head" onClick={() => setOpen(open === m.id ? null : m.id)}>
-              <span className={`other-cat other-cat-${m.category}`}>{CATEGORY_LABEL[m.category]}</span>
-              <span className="other-from">{m.fromName || m.from}</span>
-              <span className="other-subject">{m.subject || '(no subject)'}</span>
-              <span className="muted small other-when">{relativeTime(m.receivedAt)}</span>
-            </button>
-            {open === m.id && (
-              <div className="other-mail-body">
-                <div className="muted small">
-                  {m.from}
-                  {m.reason ? ` · ${m.reason}` : ''}
-                </div>
-                <pre className="other-mail-text">{m.bodyText || '(empty)'}</pre>
-                {can('sales') && (
-                  <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                    <span className="muted small">A real person?</span>
-                    <button className="btn btn-sm" disabled={busy} onClick={() => void notSpam(m, 'sender')}>
-                      Not spam — this sender
-                    </button>
-                    <button className="btn btn-sm" disabled={busy} onClick={() => void notSpam(m, 'domain')}>
-                      Everyone at @{m.from.split('@')[1]}
-                    </button>
-                  </div>
-                )}
-              </div>
-            )}
-          </li>
-        ))}
-      </ul>
-      {more && (
-        <button className="btn btn-sm" style={{ marginTop: 10 }} onClick={() => void loadMore()}>
-          Load older
-        </button>
-      )}
-    </div>
-  );
-}
-
 /** "Mark as spam": closes their conversations, files their mail under Other mail, and remembers it. */
 function SpamButton({ email, onDone }: { email: string; onDone: () => void }) {
   const [asking, setAsking] = useState(false);
@@ -689,7 +661,7 @@ function SpamButton({ email, onDone }: { email: string; onDone: () => void }) {
 const lastActivity = (t: EmailThread) => new Date(t.messages.at(-1)?.sentAt ?? t.draftCreatedAt ?? t.createdAt).getTime();
 const isWaiting = (t: EmailThread) => Boolean(t.awaitingReplySince && t.status !== 'closed');
 
-function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: number; onBack: () => void; onChanged: () => void }) {
+function PersonPage({ email, topic, tick, onBack, onChanged }: { email: string; topic: string | null; tick: number; onBack: () => void; onChanged: () => void }) {
   const { can } = useAuth();
   const [data, setData] = useState<PersonDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -697,7 +669,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
   const [busy, setBusy] = useState(false);
   const [showOld, setShowOld] = useState(false);
   const [activeTopic, setActiveTopic] = useState<string | null>(null);
-  const [forwarding, setForwarding] = useState<{ thread: EmailThread; m: Message } | null>(null);
+  const [forwarding, setForwarding] = useState<Forward | null>(null);
   // The banner stays pinned; its live height tells the topic list and jump targets where to sit below it.
   const [profileH, setProfileH] = useState(140);
   const profileRef = (el: HTMLElement | null) => {
@@ -749,6 +721,16 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
     return { active: all.filter((t) => !away(t)), closed: all.filter(away) };
   }, [data]);
 
+  // Opened from a list: go to that conversation.
+  const arrived = useRef(false);
+  useEffect(() => {
+    if (!data || !topic || arrived.current) return;
+    arrived.current = true;
+    if (topics.closed.some((t) => t.id === topic)) setShowOld(true);
+    setActiveTopic(topic);
+    setTimeout(() => document.getElementById(`topic-${topic}`)?.scrollIntoView({ block: 'start' }), 80);
+  }, [data, topic, topics]);
+
   if (error && !data) return <ErrorBanner message={error} />;
   if (!data) return <Loading />;
   const p = data.person;
@@ -762,15 +744,11 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
   return (
     <div className="person-page" style={{ ['--profile-h' as string]: `${profileH}px` }}>
       {forwarding && (
-        <ComposeModal
-          forward={forwarding}
-          onClose={() => setForwarding(null)}
-          onSent={() => (setForwarding(null), reload())}
-        />
+        <ComposeModal forward={forwarding} onClose={() => (setForwarding(null), reload())} />
       )}
       {error && <ErrorBanner message={error} />}
       <header className="profile" ref={profileRef}>
-        <button className="icon-btn profile-back" onClick={onBack} title="Back to Conversations">
+        <button className="icon-btn profile-back" data-key="back" onClick={onBack} title="Back to Conversations">
           ←
         </button>
         <Avatar name={p.name} email={p.email} size={64} />
@@ -847,7 +825,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
       </nav>
       <div className="timeline">
         {topics.active.map((t) => (
-          <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onBack={onBack} onForward={(m) => setForwarding({ thread: t, m })} />
+          <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onBack={onBack} onForward={(m) => setForwarding(forwardOf(t.id, m))} />
         ))}
         {topics.active.length === 0 && <p className="muted">No open conversations.</p>}
         {topics.closed.length > 0 && (
@@ -855,7 +833,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
             <button className="link-btn small" onClick={() => setShowOld(!showOld)}>
               {showOld ? 'Hide' : 'Show'} {topics.closed.length} closed, archived or deleted conversation{topics.closed.length === 1 ? '' : 's'}
             </button>
-            {(showOld || topics.active.length === 0) && topics.closed.map((t) => <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onBack={onBack} onForward={(m) => setForwarding({ thread: t, m })} />)}
+            {(showOld || topics.active.length === 0) && topics.closed.map((t) => <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onBack={onBack} onForward={(m) => setForwarding(forwardOf(t.id, m))} />)}
           </div>
         )}
       </div>
@@ -868,6 +846,8 @@ type Message = EmailThread['messages'][number];
 
 function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }: { thread: EmailThread; person: PersonDetail['person']; names: Record<string, string>; onChanged: () => void; onBack: () => void; onForward: (m: Message) => void }) {
   const { can } = useAuth();
+  const { outbox, queued } = useMail();
+  const pending = outbox.filter((o) => o.threadId === t.id && o.status !== 'failed');
   const waiting = isWaiting(t);
   const overdue = waiting && Date.now() - new Date(t.awaitingReplySince!).getTime() > 48 * 3_600_000;
   const hasDraft = t.status === 'draft' && Boolean(t.draftBody);
@@ -889,7 +869,6 @@ function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }
     setError(null);
     try {
       await fn();
-      if (kind === 'send') await saver.forget();
       setText(EMPTY);
       setOpen(false);
       extras.clear();
@@ -900,6 +879,12 @@ function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }
       setBusy(null);
     }
   };
+  const send = (w: SendWhen) =>
+    void run('send', async () => {
+      const q = open ? await api.replyOnConversation(t.id, text.text, { ...extras.payload(), ...formatted(text), ...w }) : await api.sendWaitingDraft(t.id, { ...extras.payload(), ...w });
+      await saver.forget();
+      queued(q, w);
+    });
   const suggest = async () => {
     setBusy('ai');
     setError(null);
@@ -914,10 +899,12 @@ function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }
   };
 
   return (
-    <section id={`topic-${t.id}`} className={`topic${overdue ? ' late' : waiting ? ' waiting' : ''}${t.status === 'closed' ? ' closed' : ''}`}>
+    <section id={`topic-${t.id}`} data-nav tabIndex={-1} className={`topic${overdue ? ' late' : waiting ? ' waiting' : ''}${t.status === 'closed' ? ' closed' : ''}`}>
       <header className="topic-head">
         <div style={{ minWidth: 0 }}>
-          <h3>{t.subjectLine.replace(/^(re|fwd?):\s*/i, '')}</h3>
+          <h3>
+            {t.subjectLine.replace(/^(re|fwd?):\s*/i, '')} <LabelTags labels={t.labels} />
+          </h3>
           <span className="muted small">
             {t.messages.length} email{t.messages.length === 1 ? '' : 's'} · last {relativeTime(new Date(lastActivity(t)).toISOString())}
             {t.folder === 'archived' ? ' · archived' : t.folder === 'trash' ? ' · in Trash' : t.folder === 'snoozed' && t.snoozedUntil ? ` · snoozed until ${clock(t.snoozedUntil)}` : ''}
@@ -948,7 +935,7 @@ function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }
       {can('sales') && t.messages.length > 0 && (
         <div className="topic-actions">
           <ThreadActions
-            thread={{ id: t.id, folder: t.folder, starredAt: t.starredAt, canUnread: t.messages.some((m) => m.direction === 'inbound') }}
+            thread={{ id: t.id, folder: t.folder, starredAt: t.starredAt, labels: t.labels, canUnread: t.messages.some((m) => m.direction === 'inbound') }}
             // Staying on the page would read it again at once.
             onDone={(a) => (a === 'unread' ? (onChanged(), onBack()) : onChanged())}
             onError={setError}
@@ -969,16 +956,16 @@ function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }
 
       {t.autoReplyDueAt && <div className="topic-note">Holding reply goes out {clock(t.autoReplyDueAt)} unless someone answers first.</div>}
 
-      {hasDraft && !open && (
+      <OutboxRows items={pending} />
+
+      {hasDraft && !open && !pending.some((o) => o.kind === 'draft') && (
         <div className="queue-draft" style={{ margin: '10px 0 0' }}>
           <div className="queue-draft-label">✦ AI draft {t.draftType === 'response' ? '— reply' : t.draftType?.startsWith('follow_up') ? '— follow-up' : t.draftType === 'check_in' ? '— check-in' : t.draftType === 'grant_note' ? '— new grant' : ''}</div>
           <div className="queue-draft-body">{t.draftBody}</div>
           {can('sales') && <MailExtras x={extras} reply={t.draftType === 'response' ? t.reply : undefined} />}
           {can('sales') && (
             <div className="row" style={{ gap: 8, marginTop: 10 }}>
-              <button className="btn btn-sm btn-primary" disabled={busy !== null || extras.blocked} onClick={() => void run('send', () => api.sendWaitingDraft(t.id, extras.payload()))}>
-                {busy === 'send' ? 'Sending…' : 'Send'}
-              </button>
+              <SendButton small busy={busy === 'send'} disabled={busy !== null || extras.blocked} onSend={send} />
               <button className="btn btn-sm" disabled={busy !== null} onClick={() => (setText(fromText(t.draftBody!)), setOpen(true))}>
                 Edit
               </button>
@@ -1001,9 +988,7 @@ function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }
               </DropZone>
               <MailExtras x={extras} reply={t.reply} />
               <div className="row" style={{ gap: 8, marginTop: 8 }}>
-                <button className="btn btn-primary btn-sm" disabled={!text.text.trim() || busy !== null || extras.blocked} onClick={() => void run('send', () => api.replyOnConversation(t.id, text.text, { ...extras.payload(), ...formatted(text) }))}>
-                  {busy === 'send' ? 'Sending…' : 'Send reply'}
-                </button>
+                <SendButton small label="Send reply" busy={busy === 'send'} disabled={!text.text.trim() || busy !== null || extras.blocked} onSend={send} />
                 <button className="btn btn-sm ai-btn" disabled={busy !== null} onClick={() => void suggest()}>
                   {busy === 'ai' ? 'Writing…' : '✦ Draft with AI'}
                 </button>
@@ -1016,7 +1001,7 @@ function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }
             </>
           ) : (
             <div className="row" style={{ gap: 8 }}>
-              <button className="btn btn-sm" onClick={() => setOpen(true)}>
+              <button className="btn btn-sm" data-key="reply" onClick={() => setOpen(true)}>
                 Reply
               </button>
               {!hasDraft && (
@@ -1039,20 +1024,6 @@ function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }
 
 function TimelineItem({ m, name, threadId, onForward }: { m: Message; name: string; threadId: string; onForward: () => void }) {
   const { can } = useAuth();
-  const [getting, setGetting] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const download = async (index: number, filename: string) => {
-    setGetting(index);
-    setError(null);
-    try {
-      await saveFile(await api.attachment(threadId, m.messageId, index), filename.replace(/[\\/:*?"<>|]/g, '_'));
-    } catch (e) {
-      // Closing Android's share sheet is not a failure.
-      if (!/cancel/i.test(e instanceof Error ? e.message : '')) setError(e instanceof Error ? e.message : 'Could not download the file');
-    } finally {
-      setGetting(null);
-    }
-  };
   const ours = m.direction === 'outbound';
   const who = ours
     ? m.type === 'campaign'
@@ -1061,6 +1032,8 @@ function TimelineItem({ m, name, threadId, onForward }: { m: Message; name: stri
         ? 'Holding reply (automatic)'
         : m.sentBy === 'auto-followup'
           ? 'You · follow-up (automatic)'
+        : m.sentBy === 'auto-ooo'
+          ? 'Out of office (automatic)'
         : m.sentBy === 'gmail'
           ? 'You, from Gmail'
           : m.type.startsWith('follow_up')
@@ -1090,17 +1063,9 @@ function TimelineItem({ m, name, threadId, onForward }: { m: Message; name: stri
             {m.bcc?.length ? ` · Bcc ${m.bcc.join(', ')}` : ''}
           </div>
         )}
-        <MailBody threadId={threadId} m={m} />
-        {m.attachments?.length ? (
-          <div className="bubble-files">
-            {m.attachments.map((a, i) => (
-              <button key={i} className="file-pill" disabled={getting !== null} onClick={() => void download(i, a.filename)} title="Download">
-                📎 {a.filename} <span className="muted">{getting === i ? 'downloading…' : fileSize(a.size)}</span>
-              </button>
-            ))}
-          </div>
-        ) : null}
-        {error && <div className="composer-error" style={{ marginTop: 6 }}>{error}</div>}
+        <MailBody id={m.messageId} text={m.bodyText} load={() => api.messageHtml(threadId, m.messageId).then((r) => r.html)} />
+        {!ours && m.attachments?.some((a) => /\.ics$/i.test(a.filename)) && <InviteCard threadId={threadId} messageId={m.messageId} />}
+        <FilePills files={m.attachments ?? []} load={(i) => api.attachment(threadId, m.messageId, i)} />
       </div>
     </motion.li>
   );
@@ -1108,45 +1073,59 @@ function TimelineItem({ m, name, threadId, onForward }: { m: Message; name: stri
 
 // --- New message ------------------------------------------------------------------------------------
 
-function ComposeModal({ draft, forward, onClose, onSent }: { draft?: SavedDraft; forward?: { thread: EmailThread; m: Message }; onClose: () => void; onSent: (email: string) => void }) {
+type Forward = NonNullable<SavedDraft['forward']>;
+
+/** A mail about to be forwarded, all its files with it. */
+const forwardOf = (threadId: string, m: Message): Forward => ({
+  threadId,
+  messageId: m.messageId,
+  files: m.attachments?.map((_, i) => i) ?? [],
+  subject: m.subject,
+  preview: m.bodyText.slice(0, 600),
+  attachments: m.attachments?.map(({ filename, size }) => ({ filename, size })) ?? [],
+});
+
+function ComposeModal({ draft, forward = draft?.forward, onClose }: { draft?: SavedDraft; forward?: Forward; onClose: () => void }) {
+  const { queued } = useMail();
   const [key] = useState(() => draft?.key ?? `new:${crypto.randomUUID()}`);
   const [to, setTo] = useState<string[]>(draft?.to ?? []);
-  const [subject, setSubject] = useState(forward ? `Fwd: ${forward.m.subject.replace(/^((re|fwd?):\s*)+/i, '')}` : (draft?.subject ?? ''));
+  const [subject, setSubject] = useState(draft ? draft.subject : forward ? `Fwd: ${forward.subject.replace(/^((re|fwd?):\s*)+/i, '')}` : '');
   const [body, setBody] = useState<RichValue>(draft ? { html: draft.html, text: draft.text } : EMPTY);
   // The forwarded mail's files that go along.
-  const [keep, setKeep] = useState<number[]>(forward?.m.attachments?.map((_, i) => i) ?? []);
+  const [keep, setKeep] = useState<number[]>(forward?.files ?? []);
   const extras = useMailExtras(draft);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const { replyAll: _none, ...extra } = extras.snapshot();
-  const worth = !forward && Boolean(subject.trim() || body.text.trim() || extra.files.length);
-  const saver = useDraftSaver(key, worth ? { to, subject, ...body, ...extra } : null, Boolean(draft));
-  // Closing keeps it as a draft; a forward is not kept.
+  // A forward starts with a subject: that alone is not worth keeping.
+  const worth = Boolean(body.text.trim() || extra.files.length || (forward ? draft || to.length : subject.trim()));
+  const saver = useDraftSaver(key, worth ? { to, subject, ...body, ...extra, ...(forward ? { forward: { ...forward, files: keep } } : {}) } : null, Boolean(draft));
   const close = () => {
-    if (!busy && (!forward || !body.text.trim() || window.confirm('Discard this forward?'))) onClose();
+    if (!busy) onClose();
   };
   const discard = async () => {
     setBusy(true);
     await saver.forget();
     onClose();
   };
-  const send = async () => {
+  const send = async (w: SendWhen) => {
     setBusy(true);
     setError(null);
     try {
-      await api.composeMessage({
+      const q = await api.composeMessage({
         to,
         subject,
         body: body.text,
         ...extras.payload(),
         ...formatted(body),
-        ...(forward && keep.length ? { forward: { threadId: forward.thread.id, messageId: forward.m.messageId, files: keep } } : {}),
+        ...(forward ? { forward: { threadId: forward.threadId, messageId: forward.messageId, files: keep } } : {}),
+        ...w,
       });
       await saver.forget();
-      onSent(to[0]!);
+      queued(q, w);
+      onClose();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not send');
-    } finally {
       setBusy(false);
     }
   };
@@ -1165,16 +1144,16 @@ function ComposeModal({ draft, forward, onClose, onSent }: { draft?: SavedDraft;
         </DropZone>
         {forward && (
           <div className="forwarded small muted">
-            <strong>Goes below:</strong> {forward.m.subject}
-            <div className="forwarded-text">{forward.m.bodyText.slice(0, 600)}</div>
+            <strong>Goes below:</strong> {forward.subject}
+            <div className="forwarded-text">{forward.preview}</div>
           </div>
         )}
-        {keep.length > 0 && (
+        {forward && keep.length > 0 && (
           <div className="attach-list">
             {keep.map((i) => (
               <span key={i} className="file-pill">
-                📎 {forward!.m.attachments![i]!.filename} <span className="muted">{fileSize(forward!.m.attachments![i]!.size)}</span>
-                <button type="button" className="pill-x" onClick={() => setKeep(keep.filter((k) => k !== i))} aria-label={`Remove ${forward!.m.attachments![i]!.filename}`}>
+                📎 {forward.attachments[i]?.filename} <span className="muted">{fileSize(forward.attachments[i]?.size)}</span>
+                <button type="button" className="pill-x" onClick={() => setKeep(keep.filter((k) => k !== i))} aria-label={`Remove ${forward.attachments[i]?.filename}`}>
                   ×
                 </button>
               </span>
@@ -1183,7 +1162,7 @@ function ComposeModal({ draft, forward, onClose, onSent }: { draft?: SavedDraft;
         )}
         <MailExtras x={extras} />
       </div>
-      <div className="row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+      <div className="foot-row">
         {saver.savedAt && <span className="muted small" style={{ marginRight: 'auto', alignSelf: 'center' }}>Draft saved</span>}
         {worth && (
           <button className="btn btn-ghost" disabled={busy} onClick={() => void discard()}>
@@ -1193,9 +1172,7 @@ function ComposeModal({ draft, forward, onClose, onSent }: { draft?: SavedDraft;
         <button className="btn" disabled={busy} onClick={close}>
           {worth ? 'Save and close' : 'Cancel'}
         </button>
-        <button className="btn btn-primary" disabled={busy || !allValid(to) || !subject.trim() || (!body.text.trim() && !forward) || extras.blocked} onClick={() => void send()}>
-          {busy ? 'Sending…' : 'Send'}
-        </button>
+        <SendButton busy={busy} disabled={busy || !allValid(to) || !subject.trim() || (!body.text.trim() && !forward) || extras.blocked} onSend={(w) => void send(w)} />
       </div>
     </Modal>
   );

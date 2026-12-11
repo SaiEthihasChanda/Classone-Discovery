@@ -11,6 +11,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { env } from '../../config/env.js';
 import { requestContext } from '../../middleware/requestContext.js';
+import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 
 export interface MailboxRef {
   /** Stored on conversations as `mailbox`. */
@@ -26,6 +27,12 @@ const als = new AsyncLocalStorage<MailboxRef>();
 export const sharedMailbox = (): string => env.EMAIL_FROM_ADDRESS.toLowerCase();
 
 export const inMailbox = <T>(ref: MailboxRef, fn: () => Promise<T>): Promise<T> => als.run(ref, fn);
+
+/** The same, for a mailbox known only by its key. */
+export async function inMailboxOf<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const account = await MailboxAccountModel.findOne({ email: key }, { gmailAddress: 1 }).lean();
+  return inMailbox({ key, address: account?.gmailAddress ?? sharedMailbox() }, fn);
+}
 
 export function mailboxKey(): string {
   const ref = als.getStore();

@@ -41,6 +41,8 @@ const inboundEmailSchema = new Schema(
     status: { type: String, enum: ['processed', 'failed', 'ignored'], required: true, index: true },
     /** Other mail (services/email/mailClassifier.ts): promotions, service notifications, spam. Unset = a genuine conversation or our own. */
     category: { type: String, enum: ['promotion', 'notification', 'spam'], index: true },
+    /** Other mail deleted here or in Gmail. */
+    trashedAt: Date,
     error: String,
     attempts: { type: Number, default: 0 },
   },

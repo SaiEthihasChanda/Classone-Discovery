@@ -16,6 +16,8 @@ const mailDraftSchema = new Schema(
     text: { type: String, default: '' },
     /** Uploaded files (services/email/attachments.ts). */
     files: [{ _id: false, id: String, name: String, size: Number }],
+    /** The mail being forwarded (SavedDraft in services/email/mailDrafts.ts). */
+    forward: { type: Schema.Types.Mixed },
   },
   { collection: 'mail_drafts', timestamps: true, versionKey: false },
 );
