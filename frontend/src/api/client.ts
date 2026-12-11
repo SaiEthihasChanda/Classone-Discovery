@@ -5,7 +5,7 @@
  * feature gets consistent error messages instead of each fetch call inventing
  * its own handling.
  */
-import type { Conference, ConferenceCapture, InterestDetails, RequestAction, RequestStatus, Trip, VisitPool, VisitRequest, VisitSettings, CampaignResults,  EventInput, FieldPerson,  ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport, OtherMail, OtherMailCategory, MailProspect, ReplyRecipients,
+import type { Conference, ConferenceCapture, InterestDetails, RequestAction, RequestStatus, Trip, VisitPool, VisitRequest, VisitSettings, CampaignResults,  EventInput, FieldPerson,  ScheduleEvent, ActivityLogEntry, CheckInSettings, MailboxImport, OtherMail, OtherMailCategory, MailProspect, ReplyRecipients, SavedDraft,
   AudiencePreview,
   Campaign,
   CampaignAudience,
@@ -122,8 +122,13 @@ export async function openApiFile(url: string, opts: { download?: boolean; fallb
 
 export type Role = 'admin' | 'sales' | 'viewer' | 'pending';
 
+export type ThreadAction = 'archive' | 'inbox' | 'trash' | 'restore' | 'star' | 'unstar' | 'unread' | 'snooze';
+export type DraftInput = Partial<Omit<SavedDraft, 'key' | 'person' | 'updatedAt'>>;
+
 /** What a mail carries besides its text. */
 export interface MailExtrasInput {
+  /** What was written, when it has formatting. */
+  html?: string;
   replyAll?: boolean;
   cc?: string[];
   bcc?: string[];
@@ -471,8 +476,16 @@ export const api = {
   cancelCampaign: (id: string) => request<Campaign>(`/campaigns/${id}/cancel`, { method: 'POST' }),
 
   // Conversations — the mailbox by person
-  people: (filter: PeopleFilter = 'all', q = '') =>
-    request<{ items: Person[] }>(`/conversations/people?${new URLSearchParams({ filter, ...(q ? { q } : {}) })}`),
+  people: (filter: PeopleFilter = 'all', q = '', limit = 60) =>
+    request<{ items: Person[]; total: number }>(`/conversations/people?${new URLSearchParams({ filter, limit: String(limit), ...(q ? { q } : {}) })}`),
+  threadAction: (threadId: string, action: ThreadAction, until?: Date) =>
+    request<{ ok: true }>(`/conversations/threads/${threadId}/action`, { method: 'POST', body: JSON.stringify({ action, until }) }),
+  messageHtml: (threadId: string, messageId: string) => request<{ html: string | null }>(`/conversations/threads/${threadId}/messages/${encodeURIComponent(messageId)}/html`),
+  drafts: () => request<{ items: SavedDraft[] }>('/conversations/drafts'),
+  saveDraft: (key: string, draft: DraftInput) => request<{ ok: true }>(`/conversations/drafts/${encodeURIComponent(key)}`, { method: 'PUT', body: JSON.stringify(draft) }),
+  discardDraft: (key: string) => request<{ ok: true }>(`/conversations/drafts/${encodeURIComponent(key)}/discard`, { method: 'POST' }),
+  signature: () => request<{ signature: { html: string; text: string } | null }>('/conversations/signature'),
+  setSignature: (s: { html: string; text: string }) => request<unknown>('/conversations/signature', { method: 'PUT', body: JSON.stringify(s) }),
   needsYou: () =>
     request<{
       items: Array<{
@@ -488,6 +501,7 @@ export const api = {
         autoReplyDueAt?: string;
         others?: string[];
         othersCount?: number;
+        savedDraft?: SavedDraft;
         autoReplySent: boolean;
         conversations: number;
       }>;

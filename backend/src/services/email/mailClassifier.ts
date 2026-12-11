@@ -14,7 +14,7 @@ export const OTHER_CATEGORIES: MailCategory[] = ['promotion', 'notification', 's
 export interface ClassifiableMail {
   from: string;
   /** Gmail's tab or a mailing-list header: promotion (Promotions, list mail) or notification (Updates, Social, Forums). */
-  bulkKind?: 'promotion' | 'notification';
+  bulkKind?: 'promotion' | 'notification' | 'spam';
   automatic?: boolean;
 }
 
@@ -43,6 +43,7 @@ export async function classifyMail(mail: ClassifiableMail): Promise<{ category: 
   const learned = await learnedVerdict(mail.from);
   if (learned === 'spam') return { category: 'spam', reason: 'Marked as spam by the team' };
   if (learned === 'genuine') return { category: 'genuine', reason: 'Marked as genuine by the team' };
+  if (mail.bulkKind === 'spam') return { category: 'spam', reason: 'Gmail put it in Spam' };
   if (BOUNCE.test(mail.from)) return { category: 'notification', reason: 'Delivery failure' };
   if (mail.bulkKind === 'promotion') return { category: 'promotion', reason: 'Newsletter / promotion' };
   if (mail.bulkKind === 'notification') return { category: 'notification', reason: 'Service notification' };

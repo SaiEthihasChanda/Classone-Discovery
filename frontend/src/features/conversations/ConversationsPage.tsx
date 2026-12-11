@@ -20,8 +20,10 @@ import { ErrorBanner, Loading, ScorePill, StatusBadge, relativeTime, shortInstit
 import { Icon, Modal, Segmented } from '../../components/ui';
 import { AnimatePresence, cardMotion, motion } from '../../components/motion';
 import { saveFile } from '../../lib/saveFile';
+import { EMPTY, formatted, fromText, Linked, MailBody, RichEditor, type RichValue } from './richText';
+import { DraftsList, SignatureModal, ThreadActions, useDraftSaver } from './mailTools';
 import { AddressField, allValid, DropZone, fileSize, MailExtras, useMailExtras } from './mailExtras';
-import type { CheckInSettings, EmailThread, MailboxImport, OtherMail, OtherMailCategory, Person, PersonDetail } from '../../types';
+import type { CheckInSettings, EmailThread, MailboxImport, OtherMail, OtherMailCategory, Person, PersonDetail, SavedDraft } from '../../types';
 
 type QueueItem = Awaited<ReturnType<typeof api.needsYou>>['items'][number];
 
@@ -72,7 +74,8 @@ export function ConversationsPage() {
   const [params, setParams] = useSearchParams();
   const selected = params.get('person');
   const [tick, setTick] = useState(0);
-  const [composeTo, setComposeTo] = useState<string | null>(null);
+  const [composing, setComposing] = useState<{ draft?: SavedDraft } | null>(null);
+  const [signature, setSignature] = useState(false);
 
   const go = (email: string | null) => {
     const next = new URLSearchParams(params);
@@ -101,16 +104,20 @@ export function ConversationsPage() {
             <div className="row" style={{ gap: 12 }}>
               <CheckInSwitch />
               <FollowUpSwitch />
-              <button className="btn btn-primary" onClick={() => setComposeTo('')}>
+              <button className="btn" onClick={() => setSignature(true)}>
+                Signature
+              </button>
+              <button className="btn btn-primary" onClick={() => setComposing({})}>
                 <Icon name="plus" size={16} /> New message
               </button>
             </div>
           </div>
           <NeedsYou tick={tick} onOpen={go} onChanged={() => setTick((n) => n + 1)} />
-          <Everyone tick={tick} onOpen={go} />
+          <Everyone tick={tick} onOpen={go} onDraft={(draft) => (draft.person ? go(draft.person) : setComposing({ draft }))} />
         </>
       )}
-      {composeTo !== null && <ComposeModal to={composeTo} onClose={() => setComposeTo(null)} onSent={(email) => (setComposeTo(null), setTick((n) => n + 1), go(email))} />}
+      {composing && <ComposeModal draft={composing.draft} onClose={() => (setComposing(null), setTick((n) => n + 1))} onSent={(email) => (setComposing(null), setTick((n) => n + 1), go(email))} />}
+      {signature && <SignatureModal onClose={() => setSignature(false)} />}
     </div>
   );
 }
@@ -259,12 +266,14 @@ function NeedsYou({ tick, onOpen, onChanged }: { tick: number; onOpen: (email: s
 
 function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => void; onOpen: () => void }) {
   const { can } = useAuth();
-  const [editing, setEditing] = useState(false);
-  const [text, setText] = useState(item.draft?.body ?? '');
+  const started = item.savedDraft;
+  const [editing, setEditing] = useState(Boolean(started));
+  const [text, setText] = useState<RichValue>(started ? { html: started.html, text: started.text } : EMPTY);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(false);
-  const extras = useMailExtras();
+  const extras = useMailExtras(started);
+  const saver = useDraftSaver(`reply:${item.threadId}`, editing && text.text.trim() ? { threadId: item.threadId, ...text, ...extras.snapshot() } : null, Boolean(started));
   // A follow-up draft goes to the person the conversation is with; only answers have reply-all.
   const answering = editing || item.draft?.type === 'response';
 
@@ -273,6 +282,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
     setError(null);
     try {
       await fn();
+      if (kind === 'send') await saver.forget();
       onDone();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Something went wrong');
@@ -284,7 +294,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
     setBusy('ai');
     setError(null);
     try {
-      setText((await api.aiDraftReply(item.threadId)).body);
+      setText(fromText((await api.aiDraftReply(item.threadId)).body));
       setEditing(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'The AI could not write it');
@@ -327,7 +337,9 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
 
       {item.theirMessage ? (
         <div className="queue-theirs">
-          <div className={`queue-theirs-body${long && !expanded ? ' clamped' : ''}`}>{body}</div>
+          <div className={`queue-theirs-body${long && !expanded ? ' clamped' : ''}`}>
+            <Linked text={body} />
+          </div>
           {long && (
             <button className="link-btn small" onClick={() => setExpanded(!expanded)}>
               {expanded ? 'Show less' : 'Show all'}
@@ -346,7 +358,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
       {editing ? (
         <div className="queue-edit">
           <DropZone x={extras}>
-            <textarea value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(5, text.split('\n').length + 1))} autoFocus />
+            <RichEditor value={text} onChange={setText} rows={5} autoFocus={!started} />
           </DropZone>
         </div>
       ) : item.draft ? (
@@ -363,7 +375,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
       {can('sales') && (
         <footer className="queue-actions">
           {editing ? (
-            <button className="btn btn-primary" disabled={!text.trim() || busy !== null || extras.blocked} onClick={() => void run('send', () => api.replyOnConversation(item.threadId, text, extras.payload()))}>
+            <button className="btn btn-primary" disabled={!text.text.trim() || busy !== null || extras.blocked} onClick={() => void run('send', () => api.replyOnConversation(item.threadId, text.text, { ...extras.payload(), ...formatted(text) }))}>
               {busy === 'send' ? 'Sending…' : 'Send'}
             </button>
           ) : item.draft ? (
@@ -372,7 +384,7 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
             </button>
           ) : null}
           {!editing && (
-            <button className="btn" disabled={busy !== null} onClick={() => (item.draft ? (setText(item.draft.body), setEditing(true)) : void writeWithAi())}>
+            <button className="btn" disabled={busy !== null} onClick={() => (item.draft ? (setText(fromText(item.draft.body)), setEditing(true)) : void writeWithAi())}>
               {item.draft ? 'Edit' : busy === 'ai' ? 'Writing…' : '✦ Write with AI'}
             </button>
           )}
@@ -381,7 +393,9 @@ function QueueCard({ item, onDone, onOpen }: { item: QueueItem; onDone: () => vo
               {busy === 'ai' ? 'Writing…' : '✦ Rewrite with AI'}
             </button>
           )}
+          {editing && saver.savedAt && <span className="muted small">Draft saved</span>}
           <span style={{ flex: 1 }} />
+          <ThreadActions thread={{ id: item.threadId }} onDone={(a) => a !== 'star' && onDone()} onError={setError} />
           {item.kind === 'reply' ? (
             <button className="btn btn-ghost" disabled={busy !== null} onClick={() => void run('handled', () => api.markConversationHandled(item.threadId))}>
               No reply needed
@@ -415,20 +429,24 @@ function Others({ of }: { of: { others?: string[]; othersCount?: number } }) {
 
 // --- Everyone: person cards -------------------------------------------------------------------------
 
-function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => void }) {
-  const [filter, setFilter] = useState<'all' | 'leads' | 'new' | 'other'>('all');
+const FOLDERS = { all: 'All', leads: 'Leads', new: 'Not in CRM', starred: 'Starred', snoozed: 'Snoozed', drafts: 'Drafts', archived: 'Archived', trash: 'Trash', other: 'Other mail' } as const;
+
+function Everyone({ tick, onOpen, onDraft }: { tick: number; onOpen: (email: string) => void; onDraft: (d: SavedDraft) => void }) {
+  const [filter, setFilter] = useState<keyof typeof FOLDERS>('all');
+  const [shown, setShown] = useState(60);
+  const [total, setTotal] = useState(0);
   const [q, setQ] = useState('');
   const [people, setPeople] = useState<Person[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (filter === 'other') return;
+    if (filter === 'other' || filter === 'drafts') return;
     let alive = true;
     const t = setTimeout(
       () =>
         api
-          .people(filter, q)
-          .then((r) => alive && (setPeople(r.items), setError(null)))
+          .people(filter, q, shown)
+          .then((r) => alive && (setPeople(r.items), setTotal(r.total), setError(null)))
           .catch((e) => alive && setError(e instanceof Error ? e.message : 'Could not load')),
       q ? 250 : 0,
     );
@@ -436,16 +454,16 @@ function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => v
       alive = false;
       clearTimeout(t);
     };
-  }, [filter, q, tick]);
+  }, [filter, q, tick, shown]);
 
   return (
     <section className="everyone">
       <div className="everyone-head">
         <h2>Everyone</h2>
         <div className="row" style={{ gap: 6 }}>
-          {(['all', 'leads', 'new', 'other'] as const).map((f) => (
-            <button key={f} className={`chip${filter === f ? ' active' : ''}`} onClick={() => setFilter(f)} title={f === 'other' ? 'Promotions, service notifications and spam — kept out of the conversations' : undefined}>
-              {f === 'all' ? 'All' : f === 'leads' ? 'Leads' : f === 'new' ? 'Not in CRM' : 'Other mail'}
+          {(Object.keys(FOLDERS) as Array<keyof typeof FOLDERS>).map((f) => (
+            <button key={f} className={`chip${filter === f ? ' active' : ''}`} onClick={() => (setFilter(f), setShown(60), setPeople(null))} title={f === 'other' ? 'Promotions, service notifications and spam — kept out of the conversations' : undefined}>
+              {FOLDERS[f]}
             </button>
           ))}
         </div>
@@ -455,10 +473,10 @@ function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => v
         </div>
       </div>
       <HistoryImportNote tick={tick} />
-      {filter === 'other' ? <OtherMailList q={q} tick={tick} /> : <>
+      {filter === 'other' ? <OtherMailList q={q} tick={tick} /> : filter === 'drafts' ? <DraftsList tick={tick} onOpen={onDraft} /> : <>
       {error && <ErrorBanner message={error} />}
       {!people && !error && <Loading />}
-      {people?.length === 0 && <p className="muted">{q || filter !== 'all' ? 'Nobody matches.' : 'No mail yet.'}</p>}
+      {people?.length === 0 && <p className="muted">{q ? 'Nobody matches.' : filter !== 'all' ? 'Nothing here.' : 'No mail yet.'}</p>}
       <div className="people-grid">
         <AnimatePresence mode="popLayout" initial={false}>
           {people?.map((p) => (
@@ -466,7 +484,7 @@ function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => v
               <div className="person-card-top">
                 <Avatar name={p.name} email={p.email} size={42} />
                 <div style={{ minWidth: 0 }}>
-                  <strong className="person-name">{p.name}</strong>{p.team && <span className="badge" style={{ marginLeft: 6 }}>Team</span>}
+                  <strong className="person-name">{p.starred && <span className="star-mark">★ </span>}{p.name}</strong>{p.team && <span className="badge" style={{ marginLeft: 6 }}>Team</span>}
                   <div className="muted small person-inst">{p.institution ? shortInstitute(p.institution) : p.email}</div>
                 </div>
               </div>
@@ -501,6 +519,11 @@ function Everyone({ tick, onOpen }: { tick: number; onOpen: (email: string) => v
           ))}
         </AnimatePresence>
       </div>
+      {people && total > people.length && (
+        <button className="btn btn-sm" style={{ marginTop: 12 }} onClick={() => setShown(shown + 120)}>
+          Show more ({(total - people.length).toLocaleString()} left)
+        </button>
+      )}
       </>}
     </section>
   );
@@ -722,7 +745,8 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
   // Topics needing you first, then the rest by latest activity; closed ones folded away.
   const topics = useMemo(() => {
     const all = [...(data?.threads ?? [])].sort((a, b) => Number(isWaiting(b) || b.status === 'draft') - Number(isWaiting(a) || a.status === 'draft') || lastActivity(b) - lastActivity(a));
-    return { active: all.filter((t) => t.status !== 'closed'), closed: all.filter((t) => t.status === 'closed') };
+    const away = (t: EmailThread) => t.status === 'closed' || (t.folder !== undefined && t.folder !== 'inbox');
+    return { active: all.filter((t) => !away(t)), closed: all.filter(away) };
   }, [data]);
 
   if (error && !data) return <ErrorBanner message={error} />;
@@ -739,8 +763,7 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
     <div className="person-page" style={{ ['--profile-h' as string]: `${profileH}px` }}>
       {forwarding && (
         <ComposeModal
-          to=""
-          forward={{ ...forwarding, from: forwarding.m.direction === 'outbound' ? 'me' : (forwarding.m.fromAddress ?? p.email) }}
+          forward={forwarding}
           onClose={() => setForwarding(null)}
           onSent={() => (setForwarding(null), reload())}
         />
@@ -824,15 +847,15 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
       </nav>
       <div className="timeline">
         {topics.active.map((t) => (
-          <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onForward={(m) => setForwarding({ thread: t, m })} />
+          <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onBack={onBack} onForward={(m) => setForwarding({ thread: t, m })} />
         ))}
         {topics.active.length === 0 && <p className="muted">No open conversations.</p>}
         {topics.closed.length > 0 && (
           <div className="closed-topics">
             <button className="link-btn small" onClick={() => setShowOld(!showOld)}>
-              {showOld ? 'Hide' : 'Show'} {topics.closed.length} closed conversation{topics.closed.length === 1 ? '' : 's'}
+              {showOld ? 'Hide' : 'Show'} {topics.closed.length} closed, archived or deleted conversation{topics.closed.length === 1 ? '' : 's'}
             </button>
-            {showOld && topics.closed.map((t) => <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onForward={(m) => setForwarding({ thread: t, m })} />)}
+            {(showOld || topics.active.length === 0) && topics.closed.map((t) => <TopicSection names={data.names ?? {}} key={t.id} thread={t} person={p} onChanged={reload} onBack={onBack} onForward={(m) => setForwarding({ thread: t, m })} />)}
           </div>
         )}
       </div>
@@ -843,17 +866,20 @@ function PersonPage({ email, tick, onBack, onChanged }: { email: string; tick: n
 
 type Message = EmailThread['messages'][number];
 
-function TopicSection({ thread: t, person, names, onChanged, onForward }: { thread: EmailThread; person: PersonDetail['person']; names: Record<string, string>; onChanged: () => void; onForward: (m: Message) => void }) {
+function TopicSection({ thread: t, person, names, onChanged, onBack, onForward }: { thread: EmailThread; person: PersonDetail['person']; names: Record<string, string>; onChanged: () => void; onBack: () => void; onForward: (m: Message) => void }) {
   const { can } = useAuth();
   const waiting = isWaiting(t);
   const overdue = waiting && Date.now() - new Date(t.awaitingReplySince!).getTime() > 48 * 3_600_000;
   const hasDraft = t.status === 'draft' && Boolean(t.draftBody);
-  const [open, setOpen] = useState(false);
-  const [text, setText] = useState('');
+  // A reply started earlier is picked up where it was left.
+  const [started] = useState(t.savedDraft);
+  const [open, setOpen] = useState(Boolean(started));
+  const [text, setText] = useState<RichValue>(started ? { html: started.html, text: started.text } : EMPTY);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [allShown, setAllShown] = useState(false);
-  const extras = useMailExtras();
+  const extras = useMailExtras(started);
+  const saver = useDraftSaver(`reply:${t.id}`, open && text.text.trim() ? { threadId: t.id, ...text, ...extras.snapshot() } : null, Boolean(started));
   const others = (t.participants ?? []).filter((e) => e !== person.email);
   // Long topics show their last few emails; the rest fold away.
   const msgs = allShown ? t.messages : t.messages.slice(-4);
@@ -863,7 +889,8 @@ function TopicSection({ thread: t, person, names, onChanged, onForward }: { thre
     setError(null);
     try {
       await fn();
-      setText('');
+      if (kind === 'send') await saver.forget();
+      setText(EMPTY);
       setOpen(false);
       extras.clear();
       onChanged();
@@ -877,7 +904,7 @@ function TopicSection({ thread: t, person, names, onChanged, onForward }: { thre
     setBusy('ai');
     setError(null);
     try {
-      setText((await api.aiDraftReply(t.id)).body);
+      setText(fromText((await api.aiDraftReply(t.id)).body));
       setOpen(true);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'The AI could not write it');
@@ -893,7 +920,8 @@ function TopicSection({ thread: t, person, names, onChanged, onForward }: { thre
           <h3>{t.subjectLine.replace(/^(re|fwd?):\s*/i, '')}</h3>
           <span className="muted small">
             {t.messages.length} email{t.messages.length === 1 ? '' : 's'} · last {relativeTime(new Date(lastActivity(t)).toISOString())}
-            {t.status === 'closed' && t.closedReason ? ` · closed (${t.closedReason.replace(/_/g, ' ')})` : ''}
+            {t.folder === 'archived' ? ' · archived' : t.folder === 'trash' ? ' · in Trash' : t.folder === 'snoozed' && t.snoozedUntil ? ` · snoozed until ${clock(t.snoozedUntil)}` : ''}
+            {t.status === 'closed' && t.closedReason && t.folder !== 'trash' ? ` · closed (${t.closedReason.replace(/_/g, ' ')})` : ''}
           </span>
           {others.length > 0 && (
             <div className="muted small topic-people">
@@ -917,6 +945,16 @@ function TopicSection({ thread: t, person, names, onChanged, onForward }: { thre
           <span className="muted small">Waiting on them</span>
         ) : null}
       </header>
+      {can('sales') && t.messages.length > 0 && (
+        <div className="topic-actions">
+          <ThreadActions
+            thread={{ id: t.id, folder: t.folder, starredAt: t.starredAt, canUnread: t.messages.some((m) => m.direction === 'inbound') }}
+            // Staying on the page would read it again at once.
+            onDone={(a) => (a === 'unread' ? (onChanged(), onBack()) : onChanged())}
+            onError={setError}
+          />
+        </div>
+      )}
 
       {t.messages.length > msgs.length && (
         <button className="link-btn small topic-more" onClick={() => setAllShown(true)}>
@@ -941,7 +979,7 @@ function TopicSection({ thread: t, person, names, onChanged, onForward }: { thre
               <button className="btn btn-sm btn-primary" disabled={busy !== null || extras.blocked} onClick={() => void run('send', () => api.sendWaitingDraft(t.id, extras.payload()))}>
                 {busy === 'send' ? 'Sending…' : 'Send'}
               </button>
-              <button className="btn btn-sm" disabled={busy !== null} onClick={() => (setText(t.draftBody!), setOpen(true))}>
+              <button className="btn btn-sm" disabled={busy !== null} onClick={() => (setText(fromText(t.draftBody!)), setOpen(true))}>
                 Edit
               </button>
               <button className="btn btn-sm btn-ghost" disabled={busy !== null} onClick={() => void run('discard', () => api.discardWaitingDraft(t.id))}>
@@ -954,24 +992,25 @@ function TopicSection({ thread: t, person, names, onChanged, onForward }: { thre
 
       {error && <div className="composer-error" style={{ marginTop: 10 }}>{error}</div>}
 
-      {can('sales') && t.closedReason !== 'spam' && (
+      {can('sales') && t.closedReason !== 'spam' && t.folder !== 'trash' && (
         <div className="topic-reply">
           {open ? (
             <>
               <DropZone x={extras}>
-                <textarea value={text} onChange={(e) => setText(e.target.value)} rows={Math.min(14, Math.max(4, text.split('\n').length + 1))} placeholder={`Reply to ${firstName(t.reply?.name ?? person.name)} about this…`} autoFocus />
+                <RichEditor value={text} onChange={setText} placeholder={`Reply to ${firstName(t.reply?.name ?? person.name)} about this…`} autoFocus={!started} />
               </DropZone>
               <MailExtras x={extras} reply={t.reply} />
               <div className="row" style={{ gap: 8, marginTop: 8 }}>
-                <button className="btn btn-primary btn-sm" disabled={!text.trim() || busy !== null || extras.blocked} onClick={() => void run('send', () => api.replyOnConversation(t.id, text, extras.payload()))}>
+                <button className="btn btn-primary btn-sm" disabled={!text.text.trim() || busy !== null || extras.blocked} onClick={() => void run('send', () => api.replyOnConversation(t.id, text.text, { ...extras.payload(), ...formatted(text) }))}>
                   {busy === 'send' ? 'Sending…' : 'Send reply'}
                 </button>
                 <button className="btn btn-sm ai-btn" disabled={busy !== null} onClick={() => void suggest()}>
                   {busy === 'ai' ? 'Writing…' : '✦ Draft with AI'}
                 </button>
+                {saver.savedAt && <span className="muted small">Draft saved</span>}
                 <span style={{ flex: 1 }} />
-                <button className="btn btn-sm btn-ghost" onClick={() => (setOpen(false), setText(''), extras.clear())}>
-                  Cancel
+                <button className="btn btn-sm btn-ghost" onClick={() => (setOpen(false), setText(EMPTY), extras.clear())}>
+                  Discard
                 </button>
               </div>
             </>
@@ -1000,7 +1039,6 @@ function TopicSection({ thread: t, person, names, onChanged, onForward }: { thre
 
 function TimelineItem({ m, name, threadId, onForward }: { m: Message; name: string; threadId: string; onForward: () => void }) {
   const { can } = useAuth();
-  const [open, setOpen] = useState(false);
   const [getting, setGetting] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const download = async (index: number, filename: string) => {
@@ -1031,7 +1069,6 @@ function TimelineItem({ m, name, threadId, onForward }: { m: Message; name: stri
               ? 'You · first email'
               : 'You'
     : firstName(name);
-  const long = m.bodyText.length > 360;
   return (
     <motion.li {...cardMotion} className={`tl-item ${ours ? 'ours' : 'theirs'}`}>
       <span className="tl-dot" />
@@ -1053,12 +1090,7 @@ function TimelineItem({ m, name, threadId, onForward }: { m: Message; name: stri
             {m.bcc?.length ? ` · Bcc ${m.bcc.join(', ')}` : ''}
           </div>
         )}
-        <div className={`tl-body${long && !open ? ' clamped' : ''}`}>{m.bodyText}</div>
-        {long && (
-          <button className="link-btn small" onClick={() => setOpen(!open)}>
-            {open ? 'Show less' : 'Show all'}
-          </button>
-        )}
+        <MailBody threadId={threadId} m={m} />
         {m.attachments?.length ? (
           <div className="bubble-files">
             {m.attachments.map((a, i) => (
@@ -1076,34 +1108,27 @@ function TimelineItem({ m, name, threadId, onForward }: { m: Message; name: stri
 
 // --- New message ------------------------------------------------------------------------------------
 
-/** The mail being forwarded, as text under what the person writes. */
-function forwardedText({ m, from }: { m: Message; from: string }): string {
-  return [
-    '',
-    '',
-    '---------- Forwarded message ----------',
-    ...(from === 'me' ? [] : [`From: ${from}`]),
-    `Date: ${new Date(m.sentAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}`,
-    `Subject: ${m.subject}`,
-    ...(m.to?.length ? [`To: ${m.to.join(', ')}`] : []),
-    ...(m.cc?.length ? [`Cc: ${m.cc.join(', ')}`] : []),
-    '',
-    m.bodyText,
-  ].join('\n');
-}
-
-function ComposeModal({ to: initialTo, forward, onClose, onSent }: { to: string; forward?: { thread: EmailThread; m: Message; from: string }; onClose: () => void; onSent: (email: string) => void }) {
-  const [to, setTo] = useState<string[]>(initialTo ? [initialTo] : []);
-  const [subject, setSubject] = useState(forward ? `Fwd: ${forward.m.subject.replace(/^((re|fwd?):\s*)+/i, '')}` : '');
-  const [body, setBody] = useState(forward ? forwardedText(forward) : '');
+function ComposeModal({ draft, forward, onClose, onSent }: { draft?: SavedDraft; forward?: { thread: EmailThread; m: Message }; onClose: () => void; onSent: (email: string) => void }) {
+  const [key] = useState(() => draft?.key ?? `new:${crypto.randomUUID()}`);
+  const [to, setTo] = useState<string[]>(draft?.to ?? []);
+  const [subject, setSubject] = useState(forward ? `Fwd: ${forward.m.subject.replace(/^((re|fwd?):\s*)+/i, '')}` : (draft?.subject ?? ''));
+  const [body, setBody] = useState<RichValue>(draft ? { html: draft.html, text: draft.text } : EMPTY);
   // The forwarded mail's files that go along.
   const [keep, setKeep] = useState<number[]>(forward?.m.attachments?.map((_, i) => i) ?? []);
-  const extras = useMailExtras();
+  const extras = useMailExtras(draft);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const dirty = !forward && Boolean(subject.trim() || body.trim() || extras.files.length);
+  const { replyAll: _none, ...extra } = extras.snapshot();
+  const worth = !forward && Boolean(subject.trim() || body.text.trim() || extra.files.length);
+  const saver = useDraftSaver(key, worth ? { to, subject, ...body, ...extra } : null, Boolean(draft));
+  // Closing keeps it as a draft; a forward is not kept.
   const close = () => {
-    if (!busy && (!dirty || window.confirm('Discard this message?'))) onClose();
+    if (!busy && (!forward || !body.text.trim() || window.confirm('Discard this forward?'))) onClose();
+  };
+  const discard = async () => {
+    setBusy(true);
+    await saver.forget();
+    onClose();
   };
   const send = async () => {
     setBusy(true);
@@ -1112,10 +1137,12 @@ function ComposeModal({ to: initialTo, forward, onClose, onSent }: { to: string;
       await api.composeMessage({
         to,
         subject,
-        body,
+        body: body.text,
         ...extras.payload(),
+        ...formatted(body),
         ...(forward && keep.length ? { forward: { threadId: forward.thread.id, messageId: forward.m.messageId, files: keep } } : {}),
       });
+      await saver.forget();
       onSent(to[0]!);
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not send');
@@ -1134,11 +1161,14 @@ function ComposeModal({ to: initialTo, forward, onClose, onSent }: { to: string;
           <input value={subject} onChange={(e) => setSubject(e.target.value)} />
         </label>
         <DropZone x={extras}>
-          <label className="field" style={{ margin: 0 }}>
-            <span>Message</span>
-            <textarea rows={9} value={body} onChange={(e) => setBody(e.target.value)} />
-          </label>
+          <RichEditor value={body} onChange={setBody} rows={forward ? 4 : 9} placeholder={forward ? 'Add a note (optional)' : 'Message'} />
         </DropZone>
+        {forward && (
+          <div className="forwarded small muted">
+            <strong>Goes below:</strong> {forward.m.subject}
+            <div className="forwarded-text">{forward.m.bodyText.slice(0, 600)}</div>
+          </div>
+        )}
         {keep.length > 0 && (
           <div className="attach-list">
             {keep.map((i) => (
@@ -1154,10 +1184,16 @@ function ComposeModal({ to: initialTo, forward, onClose, onSent }: { to: string;
         <MailExtras x={extras} />
       </div>
       <div className="row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 16 }}>
+        {saver.savedAt && <span className="muted small" style={{ marginRight: 'auto', alignSelf: 'center' }}>Draft saved</span>}
+        {worth && (
+          <button className="btn btn-ghost" disabled={busy} onClick={() => void discard()}>
+            Discard
+          </button>
+        )}
         <button className="btn" disabled={busy} onClick={close}>
-          Cancel
+          {worth ? 'Save and close' : 'Cancel'}
         </button>
-        <button className="btn btn-primary" disabled={busy || !allValid(to) || !subject.trim() || !body.trim() || extras.blocked} onClick={() => void send()}>
+        <button className="btn btn-primary" disabled={busy || !allValid(to) || !subject.trim() || (!body.text.trim() && !forward) || extras.blocked} onClick={() => void send()}>
           {busy ? 'Sending…' : 'Send'}
         </button>
       </div>

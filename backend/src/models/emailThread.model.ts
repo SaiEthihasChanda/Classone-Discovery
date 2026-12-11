@@ -34,6 +34,8 @@ const messageSchema = new Schema(
     cc: { type: [String], default: undefined },
     bcc: { type: [String], default: undefined },
     readAt: Date,
+    /** Deleted (in Gmail's Trash). */
+    trashedAt: Date,
     sentBy: String,
     attachments: [{ _id: false, filename: String, mimeType: String, size: Number }],
     intent: String,
@@ -87,6 +89,12 @@ const emailThreadSchema = new Schema(
     awaitingReplySince: { type: Date, index: true },
     autoReplyDueAt: Date,
     autoReplySentAt: Date,
+
+    // services/email/mailActions.ts. archivedAt and snoozedAt hold the time of the last message then: a newer one brings it back.
+    archivedAt: Date,
+    starredAt: Date,
+    snoozedUntil: Date,
+    snoozedAt: Date,
 
     provider: { type: String, enum: ['ethereal', 'gmail'], required: true },
     providerThreadId: String,

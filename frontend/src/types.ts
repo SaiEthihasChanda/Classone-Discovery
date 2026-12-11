@@ -239,12 +239,13 @@ export interface Person {
   lastSubject?: string;
   lastDirection?: 'inbound' | 'outbound';
   team?: boolean;
+  starred?: boolean;
   /** Everyone else on the latest mail: the first few, and how many in all. */
   others?: string[];
   othersCount?: number;
 }
 
-export type PeopleFilter = 'all' | 'needs_reply' | 'overdue' | 'unread' | 'drafts' | 'leads' | 'new';
+export type PeopleFilter = 'all' | 'needs_reply' | 'overdue' | 'unread' | 'drafts' | 'leads' | 'new' | 'starred' | 'archived' | 'snoozed' | 'trash';
 
 export interface PersonDetail {
   person: {
@@ -290,6 +291,23 @@ export interface InboundEmail {
   leadStatus?: string;
 }
 
+/** A mail started and not sent. */
+export interface SavedDraft {
+  key: string;
+  threadId?: string;
+  /** Who a reply is to. */
+  person?: string;
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  replyAll?: boolean;
+  subject: string;
+  html: string;
+  text: string;
+  files: { id: string; name: string; size: number }[];
+  updatedAt?: string;
+}
+
 export interface ReplyRecipients {
   to?: string;
   name?: string;
@@ -306,6 +324,12 @@ export interface EmailThread {
   participants?: string[];
   /** Who a reply goes to, and who reply-all adds (person page only). */
   reply?: ReplyRecipients;
+  /** Where it is (person page only). */
+  folder?: 'inbox' | 'archived' | 'snoozed' | 'trash';
+  starredAt?: string;
+  snoozedUntil?: string;
+  /** A reply that was started and not sent. */
+  savedDraft?: SavedDraft;
   leadEmailSnapshot: string;
   subjectLine: string;
   status: 'draft' | 'open' | 'replied' | 'closed';

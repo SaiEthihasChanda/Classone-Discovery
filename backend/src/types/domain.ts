@@ -323,6 +323,8 @@ export interface ThreadMessage {
   bcc?: string[];
   /** Inbound: when someone opened it in the app (or it was already read in Gmail). Unset = unread. */
   readAt?: Date;
+  /** Deleted (in Gmail's Trash). */
+  trashedAt?: Date;
   /** Outbound: the app user who sent it (manual replies, approvals). */
   sentBy?: string;
   attachments?: Array<{ filename: string; mimeType?: string; size?: number }>;
@@ -395,6 +397,11 @@ export interface EmailThread {
   autoReplyDueAt?: Date;
   /** When the last holding reply went out — at most one per message of theirs. */
   autoReplySentAt?: Date;
+  /** services/email/mailActions.ts (archivedAt, snoozedAt: the time of the last message then). */
+  archivedAt?: Date;
+  starredAt?: Date;
+  snoozedUntil?: Date;
+  snoozedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }

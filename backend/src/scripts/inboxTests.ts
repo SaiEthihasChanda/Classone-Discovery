@@ -615,6 +615,110 @@ export async function runInboxTests(check: Check): Promise<void> {
       const t = (await EmailThreadModel.findOne({ providerThreadId: 'gt-rf' }).lean()) as any;
       assert.deepEqual([...t.participants].sort(), ['rf.one@uni.example', 'rf.two@uni.example']);
     });
+
+    await check('archive, snooze, star, unread and delete: done in Gmail first, undone by a new mail or by hand', async () => {
+      const conv = await import('../services/email/conversationService.js');
+      const { actOnThread, applyGmailChanges } = await import('../services/email/mailActions.js');
+      const { setActiveInboxSource } = await import('../services/email/inboxPoller.js');
+      const { inMailbox } = await import('../services/email/mailboxContext.js');
+      const who = 'folder.one@uni.example';
+      const first = mail(who, '[other] Folder mail', { gmailThreadId: 'gt-folder' });
+      await pollInbox(source);
+      const t = async () => (await conv.personDetail(who)).threads[0]!;
+      const { id } = await t();
+      const listed = async (f: Parameters<typeof conv.listPeople>[0]) => (await conv.listPeople(f)).some((p) => p.email === who);
+      const calls: unknown[][] = [];
+      const gmail = { listRecentIds: async () => [], get: async () => null, modify: async (...a: unknown[]) => void calls.push(['modify', ...a]), trash: async (...a: unknown[]) => void calls.push(['trash', ...a]) };
+      setActiveInboxSource(gmail as never);
+
+      await actOnThread(id, 'archive');
+      assert.deepEqual(calls.at(-1), ['modify', [first.gmailId], [], ['INBOX']]);
+      assert.ok(!(await listed('all')) && (await listed('archived')));
+      await assert.rejects(() => inMailbox({ key: 'someone.else@x.example', address: 'x' }, () => actOnThread(id, 'inbox')), /not found/i);
+      assert.ok((await conv.listPeople('all', 'Folder mail')).some((p) => p.email === who), 'search finds archived mail');
+      mail(who, '[other] Folder mail again', { gmailThreadId: 'gt-folder', receivedAt: new Date(Date.now() + 1000) });
+      await pollInbox(source);
+      assert.ok(await listed('all'), 'a new mail brings it back');
+
+      await assert.rejects(() => actOnThread(id, 'snooze', new Date(Date.now() - 1)), /future/);
+      await actOnThread(id, 'snooze', new Date(Date.now() + 3_600_000));
+      assert.ok(!(await listed('all')) && (await listed('snoozed')));
+      assert.ok(!(await conv.needsYouQueue()).some((q) => q.threadId === id));
+      await actOnThread(id, 'inbox');
+      await actOnThread(id, 'star');
+      assert.ok(await listed('starred'));
+
+      await conv.markThreadRead(id);
+      await actOnThread(id, 'unread');
+      assert.equal((await conv.listPeople('all')).find((p) => p.email === who)!.unread, 1);
+
+      setActiveInboxSource({ ...gmail, trash: async () => { throw new Error('refused'); } } as never);
+      await assert.rejects(() => actOnThread(id, 'trash'), /Gmail did not accept/);
+      assert.ok(await listed('all'), 'Gmail refused: nothing changes here');
+      setActiveInboxSource(gmail as never);
+      await actOnThread(id, 'trash');
+      assert.deepEqual(calls.at(-1)![0], 'trash');
+      assert.ok(!(await listed('all')) && !(await listed('starred')) && (await listed('trash')));
+      assert.equal((await t()).draftBody, undefined);
+      await actOnThread(id, 'restore');
+      assert.ok(await listed('all'));
+      assert.notEqual((await t()).status, 'closed');
+
+      // Done in Gmail itself; ids of a connected mailbox carry its address.
+      const last = (await t()).messages.at(-1)!.messageId;
+      await applyGmailChanges([{ id: `someone@x.example:${last}`, change: 'archived' }, { id: last, change: 'unstarred' }, { id: 'unknown', change: 'trashed' }]);
+      assert.ok((await listed('archived')) && !(await listed('starred')));
+      await applyGmailChanges([{ id: last, change: 'inbox' }, { id: last, change: 'read' }, { id: last, change: 'trashed' }]);
+      assert.equal((await t()).messages.length, 1, 'one mail deleted in Gmail is hidden, the rest stay');
+      await applyGmailChanges([{ id: last, change: 'untrashed' }]);
+      assert.equal((await t()).messages.length, 2);
+      assert.ok(await listed('all'));
+      setActiveInboxSource(null);
+    });
+
+    await check('Gmail spam: overruled for people we wrote to, kept as other mail otherwise; mail already put away is not drafted for', async () => {
+      const { EmailThreadModel } = await import('../models/emailThread.model.js');
+      const conv = await import('../services/email/conversationService.js');
+      await conv.composeMessage({ to: 'spam.known@uni.example', subject: 'Hello', body: 'Hi' });
+      mail('spam.known@uni.example', '[other] Yes please', { bulkKind: 'spam' });
+      mail('spam.stranger@uni.example', '[other] Win', { bulkKind: 'spam' });
+      mail('putaway@uni.example', '[quote_request] Seen', { putAway: true, unread: false });
+      await pollInbox(source);
+      assert.ok(await EmailThreadModel.exists({ contactEmail: 'spam.known@uni.example', 'messages.direction': 'inbound' }));
+      assert.ok(!(await EmailThreadModel.exists({ contactEmail: 'spam.stranger@uni.example' })));
+      const away = await EmailThreadModel.findOne({ contactEmail: 'putaway@uni.example' }).lean();
+      assert.ok(away && !away.draftBody && !away.awaitingReplySince);
+    });
+
+    await check('unsent mail and signatures belong to their mailbox; the signature and a forwarded mail go under what was written', async () => {
+      const conv = await import('../services/email/conversationService.js');
+      const { saveDraft, listDrafts, deleteDraft, getSignature, setSignature } = await import('../services/email/mailDrafts.js');
+      const { forwardedBlock } = await import('../services/email/mailActions.js');
+      const { inMailbox } = await import('../services/email/mailboxContext.js');
+      const other = { key: 'someone.else@x.example', address: 'x' };
+      const draft = { key: 'new:abc', to: ['d@x.example'], cc: [], bcc: [], subject: 'Half', html: 'Half<br>done', text: 'Half\ndone', files: [] };
+      await saveDraft(draft);
+      await saveDraft({ ...draft, subject: 'More' });
+      assert.deepEqual((await listDrafts()).filter((d) => d.key === 'new:abc').map((d) => d.subject), ['More']);
+      await inMailbox(other, async () => {
+        assert.equal((await listDrafts()).length, 0);
+        await deleteDraft('new:abc');
+      });
+      assert.ok((await listDrafts()).some((d) => d.key === 'new:abc'));
+      await deleteDraft('new:abc');
+
+      await setSignature({ html: '<b>Asha</b>', text: 'Asha' });
+      assert.equal(await inMailbox(other, () => getSignature()), null);
+      const t = await conv.composeMessage({ to: 'sig.one@uni.example', subject: 'Plain', body: 'a < b' });
+      const forwarded = await forwardedBlock(t.id, (await repositories.threads.findById(t.id))!.messages[0]!.messageId);
+      const f = await conv.composeMessage({ to: 'sig.two@uni.example', subject: 'Fwd: Plain', body: '', signature: await getSignature(), forwarded });
+      const m = sent.at(-1) as any;
+      assert.match(m.html, /<b>Asha<\/b>[\s\S]*Forwarded message[\s\S]*a &lt; b/);
+      assert.match(m.text, /^Asha\n\n-+ Forwarded message/);
+      assert.match((await repositories.threads.findById(f.id))!.messages[0]!.bodyText, /^-+ Forwarded message/);
+      await setSignature({ html: '', text: '' });
+      assert.equal(await getSignature(), null);
+    });
   } finally {
     setTriageFn(null);
     setEmailTransport(null);

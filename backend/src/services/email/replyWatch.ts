@@ -172,7 +172,7 @@ async function writeHoldingReply(name: string, lastIn: EmailThread['messages'][n
 
 /** Threads whose message has waited at least OVERDUE_HOURS for a real answer. */
 async function overdueThreads(now: Date): Promise<EmailThread[]> {
-  const docs = await EmailThreadModel.find({ status: { $ne: 'closed' }, awaitingReplySince: { $lte: new Date(now.getTime() - env.OVERDUE_HOURS * HOUR) } }, { _id: 1 })
+  const docs = await EmailThreadModel.find({ status: { $ne: 'closed' }, snoozedUntil: { $not: { $gt: now } }, awaitingReplySince: { $lte: new Date(now.getTime() - env.OVERDUE_HOURS * HOUR) } }, { _id: 1 })
     .sort({ awaitingReplySince: 1 })
     .lean();
   return (await Promise.all(docs.map((d) => repositories.threads.findById(String(d._id))))).filter((t): t is EmailThread => Boolean(t));

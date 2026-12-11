@@ -115,6 +115,7 @@ export async function approveAndSendOutreach(threadId: string, options: { sentBy
     to: email,
     ...(await extraRecipients(thread, email, isResponse ? options : { ...options, replyAll: false })),
     attachments: options.attachments,
+    signature: options.signature,
     subject: thread.draftSubject,
     body: thread.draftBody,
     type: thread.draftType,
@@ -176,7 +177,18 @@ export interface SendExtras {
   cc?: string[];
   bcc?: string[];
   attachments?: EmailMessage['attachments'];
+  /** What was written, formatted. */
+  html?: string;
+  signature?: MailAddOn | null;
 }
+
+/** Something that goes under what was written: a signature, the mail being forwarded. */
+export interface MailAddOn {
+  html: string;
+  text: string;
+}
+
+export const textToHtml = (text: string): string => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>');
 
 /** Cc and Bcc of a mail to `to`: reply-all's people plus the ones added by hand, each address once. */
 export async function extraRecipients(thread: EmailThread, to: string, extras: SendExtras): Promise<{ cc?: string[]; bcc?: string[] }> {
@@ -223,6 +235,8 @@ export interface SendOnThreadInput {
   subject: string;
   body: string;
   html?: string;
+  signature?: MailAddOn | null;
+  forwarded?: MailAddOn;
   attachments?: EmailMessage['attachments'];
   listUnsubscribe?: string;
   type: MessageType;
@@ -262,6 +276,10 @@ export async function sendOnNewThread(thread: EmailThread, input: SendOnThreadIn
 
 export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput): Promise<EmailThread> {
   const transport = await getTransportFor(thread.mailbox);
+  const addOns = [input.signature, input.forwarded].filter((a): a is MailAddOn => Boolean(a));
+  const html = addOns.length
+    ? `<div style="font-family:Arial,sans-serif;font-size:14px">${input.html ?? textToHtml(input.body)}${addOns.map((a) => `<br><br>${a.html}`).join('')}</div>`
+    : input.html;
   const headerIds = thread.messages.map((m) => m.rfcMessageId).filter((id): id is string => Boolean(id));
   const sent = await transport.send({
     to: input.to,
@@ -269,8 +287,8 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
     cc: input.cc?.length ? input.cc : undefined,
     bcc: input.bcc?.length ? input.bcc : undefined,
     subject: input.subject,
-    text: input.body,
-    html: input.html,
+    text: [input.body, ...addOns.map((a) => a.text)].filter(Boolean).join('\n\n'),
+    html,
     attachments: input.attachments,
     listUnsubscribe: input.listUnsubscribe,
     inReplyToMessageId: headerIds.at(-1),
@@ -286,7 +304,7 @@ export async function sendOnThread(thread: EmailThread, input: SendOnThreadInput
     direction: 'outbound',
     type: input.type,
     subject: input.subject,
-    bodyText: input.body,
+    bodyText: [input.body, input.forwarded?.text].filter(Boolean).join('\n\n') || '(empty)',
     sentAt: now,
     to: [input.to, ...(input.alsoTo ?? [])].map((a) => a.toLowerCase()),
     cc: input.cc ?? [],

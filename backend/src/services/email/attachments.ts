@@ -1,8 +1,8 @@
 /**
  * Files on mails.
  *
- * Sending: the browser uploads each file on its own (`saveUpload`); it waits in a temporary folder under the
- * uploader's mailbox until the mail that names it is sent, or a day passes. Uploads are read back only by the
+ * Sending: the browser uploads each file on its own (`saveUpload`); it waits on the server under the
+ * uploader's mailbox until the mail that names it is sent, or 30 days pass. Uploads are read back only by the
  * mailbox that made them.
  *
  * Receiving: only a file's name and size are stored with a message. The file itself stays in Gmail and is
@@ -10,7 +10,6 @@
  */
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { ApiError } from '../../middleware/errorHandler.js';
 import { repositories } from '../../repositories/index.js';
@@ -23,8 +22,9 @@ export type MailFile = NonNullable<EmailMessage['attachments']>[number];
 
 /** Gmail's own limit for the files on one mail. */
 export const MAX_MAIL_BYTES = 25 * 1024 * 1024;
-const KEEP_MS = 24 * 3_600_000;
-const DIR = path.join(os.tmpdir(), 'classone-mail-uploads');
+/** Long enough for a saved draft to be finished. */
+const KEEP_MS = 30 * 24 * 3_600_000;
+const DIR = path.resolve('data', 'mail-uploads');
 
 interface UploadMeta {
   mailbox: string;

@@ -76,3 +76,6 @@ graphify-out/
 
 frontend/dist-conferences/
 frontend/.firebase/
+
+# Files uploaded for mails being written
+backend/data/

@@ -24,18 +24,22 @@ import { assertOwnThreadId } from '../services/email/conversationService.js';
 import { approveAndSendOutreach, rejectDraft, type SendExtras } from '../services/email/outreachService.js';
 import { getFollowUpMode, setFollowUpMode } from '../services/email/followUpScheduler.js';
 import { assertSize, dropUploads, fetchAttachment, MAX_MAIL_BYTES, readUploads, saveUpload, type MailFile } from '../services/email/attachments.js';
+import { actOnThread, forwardedBlock, originalHtml, THREAD_ACTIONS } from '../services/email/mailActions.js';
+import { deleteDraft, getSignature, listDrafts, saveDraft, setSignature } from '../services/email/mailDrafts.js';
 import { ContactModel } from '../models/contact.model.js';
 
 export const conversationsRouter = Router();
 
 const objectId = z.string().regex(/^[a-f\d]{24}$/i);
-const filterSchema = z.enum(['all', 'needs_reply', 'overdue', 'unread', 'drafts', 'leads', 'new']).catch('all');
+const filterSchema = z.enum(['all', 'needs_reply', 'overdue', 'unread', 'drafts', 'leads', 'new', 'starred', 'archived', 'snoozed', 'trash']).catch('all');
 
 conversationsRouter.get(
   '/people',
   asyncHandler(async (req, res) => {
     const filter = filterSchema.parse(req.query.filter) as PeopleFilter;
-    res.json({ items: await listPeople(filter, typeof req.query.q === 'string' ? req.query.q : '') });
+    const people = await listPeople(filter, typeof req.query.q === 'string' ? req.query.q : '');
+    const limit = z.coerce.number().int().min(1).max(10_000).catch(60).parse(req.query.limit);
+    res.json({ items: people.slice(0, limit), total: people.length });
   }),
 );
 
@@ -230,14 +234,89 @@ conversationsRouter.get(
   }),
 );
 
+/** A mail as it was formatted (untrusted HTML: the page shows it in a sandboxed frame). */
+conversationsRouter.get(
+  '/threads/:id/messages/:messageId/html',
+  asyncHandler(async (req, res) => {
+    res.json({ html: await originalHtml(threadId(req.params.id), req.params.messageId!) });
+  }),
+);
+
+/** Archive, delete, star, snooze, mark unread — done in Gmail too (services/email/mailActions.ts). */
+conversationsRouter.post(
+  '/threads/:id/action',
+  asyncHandler(async (req, res) => {
+    const body = z.object({ action: z.enum(THREAD_ACTIONS), until: z.coerce.date().optional() }).parse(req.body ?? {});
+    await actOnThread(threadId(req.params.id), body.action, body.until);
+    res.json({ ok: true });
+  }),
+);
+
+/** Unsent mail being written, saved as it is typed. */
+conversationsRouter.get(
+  '/drafts',
+  asyncHandler(async (_req, res) => {
+    res.json({ items: await listDrafts() });
+  }),
+);
+
+const draftKey = (raw: string | undefined) => z.string().regex(/^(reply|new):[\w-]{1,80}$/).parse(raw);
+
+conversationsRouter.put(
+  '/drafts/:key',
+  asyncHandler(async (req, res) => {
+    const list = z.array(z.string().max(320)).max(100).default([]);
+    const body = z
+      .object({
+        threadId: objectId.optional(),
+        to: list,
+        cc: list,
+        bcc: list,
+        replyAll: z.boolean().optional(),
+        subject: z.string().max(1000).default(''),
+        html: z.string().max(200_000).default(''),
+        text: z.string().max(200_000).default(''),
+        files: z.array(z.object({ id: z.string().uuid(), name: z.string().max(400), size: z.number().min(0) })).max(30).default([]),
+      })
+      .parse(req.body ?? {});
+    await saveDraft({ ...body, key: draftKey(req.params.key) });
+    res.json({ ok: true });
+  }),
+);
+
+conversationsRouter.post(
+  '/drafts/:key/discard',
+  asyncHandler(async (req, res) => {
+    await deleteDraft(draftKey(req.params.key));
+    res.json({ ok: true });
+  }),
+);
+
+/** The person's own signature, added to the mail they send. */
+conversationsRouter.get(
+  '/signature',
+  asyncHandler(async (_req, res) => {
+    res.json({ signature: await getSignature() });
+  }),
+);
+
+conversationsRouter.put(
+  '/signature',
+  asyncHandler(async (req, res) => {
+    const body = z.object({ html: z.string().max(20_000), text: z.string().max(5_000) }).parse(req.body ?? {});
+    await setSignature(body);
+    res.json({ signature: await getSignature() });
+  }),
+);
+
 const addresses = z.array(z.string().trim().email()).max(50);
-const extrasSchema = z.object({ replyAll: z.boolean().optional(), cc: addresses.optional(), bcc: addresses.optional(), attachments: z.array(z.string().uuid()).max(30).optional() });
+const extrasSchema = z.object({ html: z.string().max(200_000).optional(), replyAll: z.boolean().optional(), cc: addresses.optional(), bcc: addresses.optional(), attachments: z.array(z.string().uuid()).max(30).optional() });
 
 /** Runs a send with its uploaded files, which are dropped once it went out. */
 async function withFiles<T>(extras: z.infer<typeof extrasSchema>, send: (e: SendExtras) => Promise<T>, more: MailFile[] = []): Promise<T> {
   const files = [...more, ...(await readUploads(extras.attachments))];
   assertSize(files);
-  const result = await send({ replyAll: extras.replyAll, cc: extras.cc, bcc: extras.bcc, attachments: files.length ? files : undefined });
+  const result = await send({ replyAll: extras.replyAll, cc: extras.cc, bcc: extras.bcc, html: extras.html, attachments: files.length ? files : undefined, signature: await getSignature() });
   await dropUploads(extras.attachments);
   return result;
 }
@@ -292,13 +371,15 @@ conversationsRouter.post(
       .extend({
         to: addresses.min(1),
         subject: z.string().min(1).max(300),
-        body: z.string().min(1).max(100_000),
+        /** May be empty when forwarding. */
+        body: z.string().max(100_000),
         /** Forwarding: files of an existing message to send along. */
         forward: z.object({ threadId: objectId, messageId: z.string().min(1), files: z.array(z.number().int().min(0)).max(50) }).optional(),
       })
       .parse(req.body ?? {});
+    const block = body.forward ? await forwardedBlock(body.forward.threadId, body.forward.messageId) : undefined;
     const forwarded: MailFile[] = [];
     for (const i of body.forward?.files ?? []) forwarded.push(await fetchAttachment(body.forward!.threadId, body.forward!.messageId, i));
-    res.status(201).json(await withFiles(body, (extras) => composeMessage({ to: body.to, subject: body.subject, body: body.body, sentBy: req.user?.email, cc: extras.cc, bcc: extras.bcc, attachments: extras.attachments }), forwarded));
+    res.status(201).json(await withFiles(body, (extras) => composeMessage({ to: body.to, subject: body.subject, body: body.body, sentBy: req.user?.email, cc: extras.cc, bcc: extras.bcc, html: extras.html, signature: extras.signature, attachments: extras.attachments, forwarded: block }), forwarded));
   }),
 );

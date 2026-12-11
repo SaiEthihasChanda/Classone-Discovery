@@ -4,7 +4,7 @@
  */
 import { useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react';
 import { api, type MailExtrasInput } from '../../api/client';
-import type { ReplyRecipients } from '../../types';
+import type { ReplyRecipients, SavedDraft } from '../../types';
 
 /** Gmail's limit for all files on one mail. */
 const MAX_BYTES = 25 * 1024 * 1024;
@@ -23,11 +23,11 @@ export const fileSize = (bytes?: number): string => (!bytes ? '' : bytes < 1024 
 
 let nextKey = 1;
 
-export function useMailExtras() {
-  const [replyAll, setReplyAll] = useState(false);
-  const [cc, setCc] = useState<string[]>([]);
-  const [bcc, setBcc] = useState<string[]>([]);
-  const [files, setFiles] = useState<AttachedFile[]>([]);
+export function useMailExtras(saved?: SavedDraft) {
+  const [replyAll, setReplyAll] = useState(saved?.replyAll ?? false);
+  const [cc, setCc] = useState<string[]>(saved?.cc ?? []);
+  const [bcc, setBcc] = useState<string[]>(saved?.bcc ?? []);
+  const [files, setFiles] = useState<AttachedFile[]>(() => (saved?.files ?? []).map((f) => ({ key: nextKey++, ...f })));
 
   const patch = (key: number, p: Partial<AttachedFile>) => setFiles((cur) => cur.map((f) => (f.key === key ? { ...f, ...p } : f)));
   const add = (list: Iterable<File>) => {
@@ -67,6 +67,8 @@ export function useMailExtras() {
       ...(bcc.length ? { bcc } : {}),
       ...(files.length ? { attachments: files.flatMap((f) => (f.id ? [f.id] : [])) } : {}),
     }),
+    /** For saving an unsent mail. */
+    snapshot: () => ({ replyAll, cc, bcc, files: files.flatMap((f) => (f.id ? [{ id: f.id, name: f.name, size: f.size }] : [])) }),
     clear: () => (setReplyAll(false), setCc([]), setBcc([]), setFiles([])),
   };
 }
@@ -198,7 +200,7 @@ export function AddressField({ label, value, onChange, autoFocus }: { label: str
         aria-label={label}
         placeholder={value.length ? '' : 'name@institute.ac.in'}
         onFocus={() => {
-          if (!known.length) void api.people('all').then((r) => setKnown(r.items)).catch(() => {});
+          if (!known.length) void api.people('all', '', 500).then((r) => setKnown(r.items)).catch(() => {});
         }}
         onChange={(e) => {
           const v = e.target.value;

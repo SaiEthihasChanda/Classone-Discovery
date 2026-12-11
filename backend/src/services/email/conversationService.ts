@@ -24,12 +24,14 @@ import { normalizeInstitutionKey, normalizeNameKey } from '../../utils/normalize
 import { triageInbound } from './inboundTriage.js';
 import { markReadInMailbox } from './inboxPoller.js';
 import { isTeamEmail } from './teamMembers.js';
+import { folderOf } from './mailActions.js';
+import { replyDrafts, type SavedDraft } from './mailDrafts.js';
 import { mailboxFilter, mailboxKey, sharedMailbox } from './mailboxContext.js';
 import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 import { draftOutreachEmail } from './outreachDraftService.js';
-import { extraRecipients, recipientOf, replyAllCc, sendOnNewThread, sendOnThread, type SendExtras } from './outreachService.js';
+import { extraRecipients, recipientOf, replyAllCc, sendOnNewThread, sendOnThread, type MailAddOn, type SendExtras } from './outreachService.js';
 
-export type PeopleFilter = 'all' | 'needs_reply' | 'overdue' | 'unread' | 'drafts' | 'leads' | 'new';
+export type PeopleFilter = 'all' | 'needs_reply' | 'overdue' | 'unread' | 'drafts' | 'leads' | 'new' | 'starred' | 'archived' | 'snoozed' | 'trash';
 
 export interface Person {
   email: string;
@@ -61,15 +63,25 @@ export interface Person {
   lastDirection?: 'inbound' | 'outbound';
   /** A teammate (someone who signs in here): internal conversation. */
   team?: boolean;
+  starred?: boolean;
   /** Everyone else on the latest mail (names, else addresses): the first few, and how many in all. */
   others: string[];
   othersCount: number;
 }
 
+const EPOCH = new Date(0);
+
 /** Intents whose last message doesn't need an answer from us. */
 const NO_ANSWER = ['unsubscribe', 'out_of_office', 'not_interested'];
 
 const emailKey = { $toLower: { $ifNull: ['$contactEmail', '$leadEmailSnapshot'] } };
+
+/** The conversations a list shows. Search looks everywhere but the trash, like Gmail's. */
+function inFolder(filter: PeopleFilter, q: string): Record<string, unknown> {
+  if (filter === 'starred') return { starredAt: { $gt: EPOCH }, folder: { $ne: 'trash' } };
+  if (filter === 'archived' || filter === 'snoozed' || filter === 'trash') return { folder: filter };
+  return q.trim() ? { folder: { $ne: 'trash' } } : { folder: 'inbox' };
+}
 
 /** People with mail, newest activity first — the Conversations panels. */
 export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<Person[]> {
@@ -80,20 +92,40 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
     {
       $addFields: {
         owner: emailKey,
-        last: { $arrayElemAt: ['$messages', -1] },
-        writer: { $arrayElemAt: [{ $filter: { input: '$messages', cond: { $eq: ['$$this.direction', 'inbound'] } } }, -1] },
+        live: { $filter: { input: '$messages', cond: { $not: ['$$this.trashedAt'] } } },
       },
     },
+    { $addFields: { gone: { $and: [{ $gt: [{ $size: '$messages' }, 0] }, { $eq: [{ $size: '$live' }, 0] }] } } },
+    { $addFields: { live: { $cond: ['$gone', '$messages', '$live'] } } },
+    {
+      $addFields: {
+        last: { $arrayElemAt: ['$live', -1] },
+        writer: { $arrayElemAt: [{ $filter: { input: '$live', cond: { $eq: ['$$this.direction', 'inbound'] } } }, -1] },
+      },
+    },
+    // Which folder it is in (the same rules as folderOf in mailActions.ts).
+    {
+      $addFields: {
+        folder: {
+          $switch: {
+            branches: [
+              { case: '$gone', then: 'trash' },
+              { case: { $and: [{ $gt: ['$snoozedUntil', new Date()] }, { $gte: ['$snoozedAt', { $ifNull: ['$last.sentAt', EPOCH] }] }] }, then: 'snoozed' },
+              { case: { $and: [{ $gt: ['$archivedAt', EPOCH] }, { $gte: ['$archivedAt', { $ifNull: ['$last.sentAt', EPOCH] }] }] }, then: 'archived' },
+            ],
+            default: 'inbox',
+          },
+        },
+      },
+    },
+    { $match: inFolder(filter, q) },
     // A group conversation shows under everyone on it; what waits for us counts under whoever wrote last.
     { $addFields: { people: { $setUnion: [['$owner'], { $ifNull: ['$participants', []] }] } } },
     { $addFields: { email: '$people', holder: { $cond: [{ $in: ['$writer.fromAddress', '$people'] }, '$writer.fromAddress', '$owner'] } } },
-    { $unwind: '$email' },
     {
       $addFields: {
         lastAt: { $ifNull: ['$last.sentAt', '$updatedAt'] },
-        mine: { $eq: ['$email', '$holder'] },
-        isOwner: { $eq: ['$email', '$owner'] },
-        unread: { $size: { $filter: { input: '$messages', cond: { $and: [{ $eq: ['$$this.direction', 'inbound'] }, { $not: ['$$this.readAt'] }] } } } },
+        unread: { $size: { $filter: { input: '$live', cond: { $and: [{ $eq: ['$$this.direction', 'inbound'] }, { $not: ['$$this.readAt'] }] } } } },
         // Waiting for a real answer from us (an automatic holding reply doesn't count as one).
         waiting: { $cond: [{ $and: [{ $ne: [{ $ifNull: ['$awaitingReplySince', null] }, null] }, { $ne: ['$status', 'closed'] }] }, 1, 0] },
         late: {
@@ -102,6 +134,10 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
         hasDraft: { $cond: [{ $and: [{ $eq: ['$status', 'draft'] }, { $ne: [{ $ifNull: ['$draftBody', null] }, null] }] }, 1, 0] },
       },
     },
+    // The messages themselves are not needed past here: sorting without them stays small.
+    { $unset: ['messages', 'live', 'writer'] },
+    { $unwind: '$email' },
+    { $addFields: { mine: { $eq: ['$email', '$holder'] }, isOwner: { $eq: ['$email', '$owner'] } } },
     { $addFields: Object.fromEntries(['unread', 'waiting', 'late', 'hasDraft'].map((f) => [f, { $cond: ['$mine', `$${f}`, 0] }])) },
     { $sort: { lastAt: -1 } },
     {
@@ -123,6 +159,7 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
         leadId: { $max: { $cond: ['$isOwner', '$leadId', null] } },
         contactName: { $max: { $cond: ['$isOwner', '$contactName', null] } },
         team: { $max: { $cond: ['$team', 1, 0] } },
+        starred: { $max: { $cond: [{ $gt: ['$starredAt', EPOCH] }, 1, 0] } },
       },
     },
     { $sort: { lastAt: -1 } },
@@ -169,6 +206,7 @@ export async function listPeople(filter: PeopleFilter = 'all', q = ''): Promise<
         lastSubject: r.lastSubject,
         lastDirection: r.lastDirection,
         team: Boolean((r as { team?: number }).team),
+        starred: Boolean(r.starred),
         others: othersOf.get(r._id)!.slice(0, OTHERS_SHOWN).map((e) => names[e] ?? e),
         othersCount: othersOf.get(r._id)!.length,
       };
@@ -249,6 +287,7 @@ export async function personDetail(email: string) {
   const products = lead?.aiScoring.recommendedProductIds?.length
     ? (await Promise.all(lead.aiScoring.recommendedProductIds.map((id) => repositories.products.findByProductId(id)))).filter(Boolean).map((p) => p!.name)
     : [];
+  const saved = await replyDrafts(threads.map((t) => t.id));
   if (!threads.length && !lead && !contact) throw ApiError.notFound('Person');
   return {
     person: {
@@ -267,7 +306,12 @@ export async function personDetail(email: string) {
     lead: lead
       ? { id: lead.id, status: lead.status, score: lead.aiScoring.relevanceScore, products, summary: lead.research.summary, tags: lead.tags }
       : null,
-    threads: await Promise.all(threads.map(async (t) => ({ ...t, reply: await replyRecipients(t) }))),
+    threads: await Promise.all(
+      threads.map(async (t) => {
+        const folder = folderOf(t);
+        return { ...t, folder, messages: folder === 'trash' ? t.messages : t.messages.filter((m) => !m.trashedAt), reply: await replyRecipients(t), savedDraft: saved.get(t.id) };
+      }),
+    ),
     /** Names of everyone on these conversations, by address. */
     names: await namesOf(threads.flatMap((t) => [...(t.participants ?? []), ...t.messages.map((m) => m.fromAddress ?? '')])),
   };
@@ -326,11 +370,11 @@ export async function replyOnThread(threadId: string, body: string, sentBy?: str
   const lastSubject = [...thread.messages].reverse().find((m) => m.subject)?.subject ?? thread.subjectLine;
   const subject = /^re:/i.test(lastSubject) ? lastSubject : `Re: ${lastSubject}`;
   await markThreadRead(thread.id);
-  return sendOnThread(thread, { to: email, ...(await extraRecipients(thread, email, extras)), attachments: extras.attachments, subject, body: body.trim(), type: 'manual', draftedBy: 'human', sentBy, ...(thread.team ? { noFollowUp: true } : {}) });
+  return sendOnThread(thread, { to: email, ...(await extraRecipients(thread, email, extras)), attachments: extras.attachments, html: extras.html, signature: extras.signature, subject, body: body.trim(), type: 'manual', draftedBy: 'human', sentBy, ...(thread.team ? { noFollowUp: true } : {}) });
 }
 
 /** A new conversation with anyone — a lead or someone new (who becomes a contact). */
-export async function composeMessage(input: { to: string | string[]; cc?: string[]; bcc?: string[]; subject: string; body: string; sentBy?: string; attachments?: SendExtras['attachments'] }): Promise<EmailThread> {
+export async function composeMessage(input: { to: string | string[]; subject: string; body: string; sentBy?: string; forwarded?: MailAddOn } & Omit<SendExtras, 'replyAll'>): Promise<EmailThread> {
   const seen = new Set<string>();
   const clean = (list: string[] = []) => list.map((a) => a.trim().toLowerCase()).filter((a) => a && !seen.has(a) && seen.add(a));
   const toList = clean([input.to].flat());
@@ -341,7 +385,7 @@ export async function composeMessage(input: { to: string | string[]; cc?: string
   for (const a of everyone) if (!(await isTeamEmail(a))) outside.push(a);
   const to = outside[0] ?? toList[0] ?? '';
   if (!toList.length || !everyone.every((a) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(a))) throw new ApiError(400, 'That is not an email address.');
-  if (!input.subject.trim() || !input.body.trim()) throw new ApiError(400, 'A subject and a message are needed.');
+  if (!input.subject.trim() || (!input.body.trim() && !input.forwarded)) throw new ApiError(400, 'A subject and a message are needed.');
   const team = !outside.length;
   const lead = team ? null : await findLeadByEmail(to);
   const contact = (await ContactModel.findOne({ email: to }).lean()) as { name?: string } | null;
@@ -362,7 +406,7 @@ export async function composeMessage(input: { to: string | string[]; cc?: string
     followUp: { attemptsSent: 0, maxAttempts: 2, replyDetected: false },
   });
   if (!team) await touchContact(to, { leadId: lead?.id });
-  return sendOnNewThread(thread, { to: toList[0]!, alsoTo: toList.slice(1), cc, bcc, attachments: input.attachments, subject: input.subject.trim(), body: input.body.trim(), type: 'manual', draftedBy: 'human', sentBy: input.sentBy, ...(team ? { noFollowUp: true } : {}) });
+  return sendOnNewThread(thread, { to: toList[0]!, alsoTo: toList.slice(1), cc, bcc, attachments: input.attachments, html: input.html, signature: input.signature, forwarded: input.forwarded, subject: input.subject.trim(), body: input.body.trim(), type: 'manual', draftedBy: 'human', sentBy: input.sentBy, ...(team ? { noFollowUp: true } : {}) });
 }
 
 /**
@@ -470,6 +514,8 @@ export interface QueueItem {
   /** Everyone else on their mail (or ours, for a follow-up): the first few, and how many in all. */
   others: string[];
   othersCount: number;
+  /** A reply someone started writing. */
+  savedDraft?: SavedDraft;
 }
 
 /**
@@ -481,7 +527,8 @@ export async function needsYouQueue(): Promise<QueueItem[]> {
     $and: [mailboxFilter(), { $or: [{ awaitingReplySince: { $exists: true, $ne: null } }, { status: 'draft', draftBody: { $exists: true, $ne: null } }] }],
     status: { $ne: 'closed' },
   }).lean();
-  const threads = (await Promise.all(docs.map((d) => repositories.threads.findById(String(d._id))))).filter((t): t is EmailThread => Boolean(t));
+  const threads = (await Promise.all(docs.map((d) => repositories.threads.findById(String(d._id))))).filter((t): t is EmailThread => Boolean(t && folderOf(t) === 'inbox'));
+  const saved = await replyDrafts(threads.map((t) => t.id));
   const people = new Map((await listPeople('all')).map((p) => [p.email, p]));
   const overdueBefore = Date.now() - env.OVERDUE_HOURS * 3_600_000;
   const items: QueueItem[] = [];
@@ -517,6 +564,7 @@ export async function needsYouQueue(): Promise<QueueItem[]> {
       reply,
       others: others.slice(0, OTHERS_SHOWN).map((e) => names[e] ?? e),
       othersCount: others.length,
+      savedDraft: saved.get(t.id),
     });
   }
   const rank = (i: QueueItem) => (i.kind === 'reply' ? new Date(i.waitingSince!).getTime() : Number.MAX_SAFE_INTEGER - 1);

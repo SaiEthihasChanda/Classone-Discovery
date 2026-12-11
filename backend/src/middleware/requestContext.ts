@@ -42,7 +42,8 @@ type Describe = (p: Record<string, string>, body: Record<string, any>) => string
 const QUIET = [
   /^POST \/campaigns\/(audience\/)?preview$/,
   /^POST \/campaigns\/ai-text$/,
-  /^POST \/conversations\/threads\/[^/]+\/(read|ai-draft)$/,
+  /^POST \/conversations\/threads\/[^/]+\/(read|ai-draft|action)$/,
+  /^(POST|PUT) [/]conversations[/](attachments|drafts)/,
   /^POST \/roster\/pipeline\/estimate$/,
   /^POST \/schedules\/availability$/,
 ];
