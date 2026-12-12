@@ -86,14 +86,10 @@ const envSchema = z.object({
   EMAIL_FROM_NAME: z.string().default('Class One Systems'),
   /** How often website enquiries (classonesystems.in form) are read into Conversations. 0 = off. */
   ENQUIRY_POLL_SECONDS: z.coerce.number().int().min(0).default(120),
+  // Only a stand-in for when no Gmail is connected (local development, tests): with Gmail, mail goes out from
+  // the connected mailboxes (services/email/mailboxContext.ts).
   EMAIL_FROM_ADDRESS: z.string().default('sales@classone-systems.example'),
 
-  // Gmail send (EMAIL_PROVIDER=gmail only). GMAIL_REFRESH_TOKEN is obtained by
-  // running `npm run gmail:auth` once the client id/secret are set — see
-  // backend/src/scripts/gmailAuth.ts.
-  GMAIL_CLIENT_ID: z.string().optional(),
-  GMAIL_CLIENT_SECRET: z.string().optional(),
-  GMAIL_REFRESH_TOKEN: z.string().optional(),
   // Per-person Gmail (services/email/mailboxService.ts): a "Web application" OAuth client, and its redirect URI.
   GMAIL_WEB_CLIENT_ID: z.string().optional(),
   GMAIL_WEB_CLIENT_SECRET: z.string().optional(),

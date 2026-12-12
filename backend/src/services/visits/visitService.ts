@@ -31,7 +31,8 @@ import { escapeRegex } from '../../utils/regex.js';
 import { logActivity } from '../activity/activityService.js';
 import { sendOnNewThread } from '../email/outreachService.js';
 import { button, esc, shell } from '../email/replyWatch.js';
-import { getEmailTransport } from '../email/transports/index.js';
+import { senderFor } from '../email/transports/index.js';
+import { sharedMailbox } from '../email/mailboxContext.js';
 
 const DAY = 86_400_000;
 const IST = 330 * 60_000;
@@ -242,7 +243,7 @@ export async function readyAreas(now = new Date()): Promise<Array<{ key: string;
 
 async function planners(): Promise<string[]> {
   const admins = ((await AppUserModel.find({ role: 'admin' }, { email: 1 }).lean()) as Array<{ email?: string }>).map((u) => String(u.email ?? '').toLowerCase()).filter((e) => e.includes('@') && !e.endsWith('@localhost'));
-  return admins.length ? admins : [env.EMAIL_FROM_ADDRESS];
+  return admins.length ? admins : [sharedMailbox()];
 }
 
 /** Emails admins when an area newly becomes ready for a trip (once, until it is no longer ready). */
@@ -257,7 +258,7 @@ export async function notifyReadyAreas(now = new Date()): Promise<number> {
     'Enough people are waiting (or someone has waited long enough) to plan a trip.',
     `<ul style="margin:0 0 14px;padding-left:18px">${fresh.map((r) => `<li><strong>${esc(r.name)}</strong> — ${esc(r.reason)}</li>`).join('')}</ul><p>${button(`${env.appUrl}/schedules?view=requests`, 'Plan a trip')}</p>`,
   );
-  for (const to of await planners()) await getEmailTransport().send({ to, subject: `Ready for a trip: ${fresh.map((r) => r.name).join(', ')}`.slice(0, 160), html, text: fresh.map((r) => `${r.name}: ${r.reason}`).join('\n'), internal: true });
+  for (const to of await planners()) await (await senderFor(to)).send({ to, subject: `Ready for a trip: ${fresh.map((r) => r.name).join(', ')}`.slice(0, 160), html, text: fresh.map((r) => `${r.name}: ${r.reason}`).join('\n'), internal: true });
   return fresh.length;
 }
 
@@ -432,7 +433,7 @@ export async function notifyExecutive(id: string) {
   const html = shell(`Trip assigned to you: ${trip.title}`, `${fmtRange(trip.startDate, trip.endDate)} · ${trip.people.length} ${trip.people.length === 1 ? 'person' : 'people'}. Who has confirmed is on the trip page; on the day, check in and out for each person from My visits.`, `<table style="border-collapse:collapse;font-size:13px;margin:0 0 14px">${rows}</table>${trip.notes ? `<p><strong>Notes:</strong> ${esc(trip.notes)}</p>` : ''}<p>${button(`${env.appUrl}/schedules?view=mine`, 'Open My visits')}</p>`);
   const { eventIcs } = await import('../schedules/scheduleService.js');
   const ev = trip.eventId ? ((await ScheduleEventModel.findById(trip.eventId).lean()) as Doc | null) : null;
-  await getEmailTransport().send({ to: trip.assignee, subject: `Trip: ${trip.title} · ${fmtRange(trip.startDate, trip.endDate)}`, html, text: `${trip.title}, ${fmtRange(trip.startDate, trip.endDate)}: ${trip.people.map((p) => p.name).join(', ')}`, internal: true, attachments: ev ? [{ filename: 'trip.ics', content: Buffer.from(eventIcs(toDoc(ev) as never)), contentType: 'text/calendar; charset=utf-8' }] : undefined });
+  await (await senderFor(trip.assignee)).send({ to: trip.assignee, subject: `Trip: ${trip.title} · ${fmtRange(trip.startDate, trip.endDate)}`, html, text: `${trip.title}, ${fmtRange(trip.startDate, trip.endDate)}: ${trip.people.map((p) => p.name).join(', ')}`, internal: true, attachments: ev ? [{ filename: 'trip.ics', content: Buffer.from(eventIcs(toDoc(ev) as never)), contentType: 'text/calendar; charset=utf-8' }] : undefined });
 }
 
 // --- Answers and changes (customer on the web, or the team after a call) ------------------------------------

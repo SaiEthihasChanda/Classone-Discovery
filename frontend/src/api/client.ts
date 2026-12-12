@@ -167,7 +167,15 @@ export interface Me {
 }
 
 export interface OutreachConfig {
-  email: { provider: 'ethereal' | 'gmail'; fromName: string; fromAddress: string; gmailConfigured: boolean };
+  email: {
+    provider: 'ethereal' | 'gmail';
+    fromName: string;
+    fromAddress: string;
+    gmailConfigured: boolean;
+    /** Every connected Gmail; sendingMailbox is the one that sends mail about no one in particular. */
+    mailboxes: Array<{ email: string; gmailAddress: string; error?: string }>;
+    sendingMailbox: string | null;
+  };
   followUp: { waitDays: number; maxAttempts: number; schedule: string; cronEnabled: boolean };
   ai: { scoringProvider: string; scoringKeySet: boolean; backfillKeySet: boolean; backfillModel: string; backfillUsage: BackfillUsage };
 }
@@ -313,6 +321,7 @@ export const api = {
   connectMailbox: () => request<{ url: string }>('/mailbox/connect', { method: 'POST', body: JSON.stringify({ returnTo: window.location.origin }) }),
   disconnectMailbox: () => request<{ ok: boolean }>('/mailbox/disconnect', { method: 'POST', body: '{}' }),
   outreachConfig: () => request<OutreachConfig>('/settings/outreach'),
+  setSendingMailbox: (email: string) => request<{ sendingMailbox: string }>('/settings/sending-mailbox', { method: 'PUT', body: JSON.stringify({ email }) }),
   listUsers: () => request<{ items: AppUser[] }>('/users'),
   setUserRole: (uid: string, role: Role) =>
     request<AppUser>(`/users/${uid}`, { method: 'PATCH', body: JSON.stringify({ role }) }),

@@ -16,7 +16,7 @@ import { env } from '../../config/env.js';
 import { INDIAN_INSTITUTIONS } from '../../data/indianInstitutions.js';
 import { FacultyMemberModel } from '../../models/facultyMember.model.js';
 import { RosterRunModel } from '../../models/rosterRun.model.js';
-import { getEmailTransport, type EmailMessage, type EmailTransport } from '../email/transports/index.js';
+import { senderFor, type EmailMessage, type EmailTransport } from '../email/transports/index.js';
 import { getPipelineSettings } from './flowEngine.js';
 import { peopleByRun, type RunPeople } from './pipelineRuns.js';
 
@@ -120,8 +120,8 @@ ${
   return { subject, text, html };
 }
 
-/** Sends the email for every run that has just finished. Returns how many were sent. */
-export async function notifyFinishedRuns(now = new Date(), transport: EmailTransport = getEmailTransport()): Promise<number> {
+/** Sends the email for every run that has just finished, from the starter's own Gmail to themselves. Returns how many were sent. */
+export async function notifyFinishedRuns(now = new Date(), transport?: EmailTransport): Promise<number> {
   const candidates = (await RosterRunModel.find({
     'options.flow': true,
     'options.notifyEmail': { $exists: true, $ne: null },
@@ -153,7 +153,7 @@ export async function notifyFinishedRuns(now = new Date(), transport: EmailTrans
       .lean()) as Array<{ person: { name: string }; institution?: { name?: string }; relevance?: { score?: number } }>;
     const email = buildRunEmail(run, p, top.map((m) => ({ name: m.person.name, institute: m.institution?.name, score: m.relevance?.score })), now, settings);
     try {
-      await transport.send({ to, ...email, internal: true });
+      await (transport ?? (await senderFor(to))).send({ to, ...email, internal: true });
       await RosterRunModel.updateOne({ _id: run._id }, { $unset: { 'notification.error': '' } });
       sent += 1;
     } catch (error) {

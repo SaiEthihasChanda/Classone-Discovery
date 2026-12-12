@@ -22,7 +22,7 @@ import { escapeRegex } from '../../utils/regex.js';
 import { logActivity } from '../activity/activityService.js';
 import { sendOnNewThread } from '../email/outreachService.js';
 import { button, esc, shell } from '../email/replyWatch.js';
-import { getEmailTransport } from '../email/transports/index.js';
+import { senderFor } from '../email/transports/index.js';
 
 const MIN = 60_000;
 const DAY = 86_400_000;
@@ -273,7 +273,7 @@ export async function notifyAssignee(e: EventDoc, kind: 'new' | 'changed' | 'can
     `${eventDetailsHtml(e)}<p>${button(`${env.appUrl}/schedules?view=mine`, 'Open My visits')}</p>`,
   );
   const text = `${e.title} — ${verb}\nWhen: ${fmtWhen(e.start)} – ${fmtTime(e.end)}${e.contactName ? `\nWith: ${e.contactName}` : ''}${e.address ? `\nWhere: ${e.address}` : ''}\n\nMy visits: ${env.appUrl}/schedules?view=mine`;
-  await getEmailTransport().send({
+  await (await senderFor(e.assignee)).send({
     to: e.assignee,
     subject: `${kind === 'cancelled' ? 'Cancelled' : kind === 'changed' ? 'Changed' : 'New'}: ${e.title} · ${fmtWhen(e.start)}`,
     html,
@@ -307,7 +307,7 @@ export async function morningDigest(now = new Date()): Promise<number> {
       'Your schedule for today. Check in and out from My visits.',
       `${list.map((e) => `<h3 style="margin:14px 0 4px;font-size:15px">${esc(fmtTime(e.start))} · ${esc(e.title)}</h3>${eventDetailsHtml(e)}`).join('')}<p>${button(`${env.appUrl}/schedules?view=mine`, 'Open My visits')}</p>`,
     );
-    await getEmailTransport()
+    await (await senderFor(to))
       .send({ to, subject: `Today: ${list.map((e) => `${fmtTime(e.start)} ${e.title}`).join(' · ').slice(0, 140)}`, html, text: list.map((e) => `${fmtTime(e.start)} ${e.title}${e.address ? ` — ${e.address}` : ''}`).join('\n'), internal: true })
       .catch((err) => console.error(`[schedules] morning list to ${to} failed:`, err instanceof Error ? err.message : err));
   }

@@ -12,24 +12,34 @@ import { INDIAN_INSTITUTIONS, institutionCounts } from '../data/indianInstitutio
 import { env } from '../config/env.js';
 import { getAiProvider } from '../services/ai/enrichmentService.js';
 import { getBackfillUsage } from '../integrations/geminiBackfillBudget.js';
+import { MailboxAccountModel } from '../models/mailboxAccount.model.js';
+import { AppUserModel } from '../models/appUser.model.js';
+import { setState } from '../models/systemState.model.js';
+import { refreshSharedMailbox, SENDING_MAILBOX_STATE, sharedMailbox } from '../services/email/mailboxContext.js';
 
 export const settingsRouter = Router();
 
 /**
- * GET /api/settings/outreach — the email + AI configuration in effect. These
- * come from .env (not the editable settings document), so this is read-only;
- * secrets are reported only as set / not set.
+ * GET /api/settings/outreach — the email + AI configuration in effect. Mostly
+ * from .env (not the editable settings document), so read-only; secrets are
+ * reported only as set / not set.
  */
 settingsRouter.get(
   '/outreach',
   asyncHandler(async (_req, res) => {
     const usage = await getBackfillUsage();
+    const accounts = await MailboxAccountModel.find({}, { email: 1, gmailAddress: 1, lastError: 1 }).sort({ connectedAt: 1 }).lean();
+    const key = await refreshSharedMailbox();
+    const sender = accounts.find((a) => a.email === key);
     res.json({
       email: {
         provider: env.EMAIL_PROVIDER,
         fromName: env.EMAIL_FROM_NAME,
-        fromAddress: env.EMAIL_FROM_ADDRESS,
-        gmailConfigured: Boolean(env.GMAIL_CLIENT_ID && env.GMAIL_CLIENT_SECRET && env.GMAIL_REFRESH_TOKEN),
+        fromAddress: sender?.gmailAddress ?? sharedMailbox(),
+        gmailConfigured: Boolean(sender),
+        // Connected Gmails, and the one that sends mail about no one in particular (new-product launches, unassigned alerts).
+        mailboxes: accounts.map((a) => ({ email: a.email, gmailAddress: a.gmailAddress, error: a.lastError ?? undefined })),
+        sendingMailbox: sender ? key : null,
       },
       followUp: {
         waitDays: env.FOLLOWUP_WAIT_DAYS,
@@ -45,6 +55,18 @@ settingsRouter.get(
         backfillUsage: usage,
       },
     });
+  }),
+);
+
+/** PUT /api/settings/sending-mailbox — admins pick which connected Gmail sends the app's own mail. */
+settingsRouter.put(
+  '/sending-mailbox',
+  asyncHandler(async (req, res) => {
+    if (req.user && req.user.role !== 'admin') throw new ApiError(403, 'Only admins choose the sending mailbox.');
+    const { email } = z.object({ email: z.string().trim().toLowerCase().email() }).parse(req.body ?? {});
+    if (!(await MailboxAccountModel.exists({ email }))) throw new ApiError(400, 'That Gmail is not connected.');
+    await setState(SENDING_MAILBOX_STATE, email);
+    res.json({ sendingMailbox: await refreshSharedMailbox() });
   }),
 );
 

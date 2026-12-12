@@ -263,7 +263,7 @@ export async function buildAlerts(now = new Date(), overdueBefore = new Date(now
   }
   const inbox = inboxStatus();
   if (env.EMAIL_PROVIDER === 'gmail' && (inbox.stoppedReason || (inbox.lastError && (!inbox.lastOkAt || now.getTime() - inbox.lastOkAt.getTime() > 15 * 60_000)))) {
-    out.push({ level: 'critical', title: 'The sales inbox is not being read', detail: inbox.stoppedReason ?? `Gmail answered: ${inbox.lastError}. New replies will not appear until this is fixed.`, to: '/admin?tab=settings' });
+    out.push({ level: 'critical', title: 'A Gmail is not being read', detail: inbox.stoppedReason ?? `Gmail answered: ${inbox.lastError}. New replies will not appear until this is fixed.`, to: '/admin?tab=settings' });
   }
   const models = geminiModelStatus();
   if (models.length && models.every((m) => m.coolingUntil)) {

@@ -180,4 +180,5 @@ ${htmlRows.join('\n')}
 }
 
 /** The List-Unsubscribe header: a reply to the sales inbox, which the AI triage already handles. */
-export const listUnsubscribeHeader = () => `<mailto:${env.EMAIL_FROM_ADDRESS}?subject=unsubscribe>`;
+/** "Unsubscribe" in the mail app writes to the mailbox the campaign went out from. */
+export const listUnsubscribeHeader = (address: string) => `<mailto:${address}?subject=unsubscribe>`;

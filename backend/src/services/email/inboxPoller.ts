@@ -16,7 +16,7 @@
  * Every mail handled is kept in `inbound_emails` (both directions) — the
  * "already seen" record. A mail the AI couldn't read is kept as `failed` and
  * retried on later polls, up to MAX_ATTEMPTS. Needs gmail.readonly at least
- * (gmail.modify to also mark mail read in Gmail) — run `npm run gmail:auth`.
+ * (gmail.modify to also mark mail read in Gmail), granted when each person connects their Gmail.
  */
 import { escapeRegex } from '../../utils/regex.js';
 import { getState, setState } from '../../models/systemState.model.js';
@@ -33,7 +33,6 @@ import { normalizeInstitutionKey, normalizeNameKey } from '../../utils/normalize
 import { touchContact } from '../../models/contact.model.js';
 import { logActivity } from '../activity/activityService.js';
 import { triageInbound, type TriageResult } from './inboundTriage.js';
-import { oauthClient } from './transports/gmailTransport.js';
 import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
 import { clientForToken } from './mailboxService.js';
 import { isTeamEmail } from './teamMembers.js';
@@ -43,7 +42,7 @@ import { replyIfAway } from './vacation.js';
 import { GROUP_MAX } from './outreachService.js';
 import { classifyMail, isBounce, type MailCategory } from './mailClassifier.js';
 import { ContactModel } from '../../models/contact.model.js';
-import { inMailbox, mailboxAddress, mailboxFilter, mailboxKey, mailboxSince, sharedMailbox, type MailboxRef } from './mailboxContext.js';
+import { inMailbox, mailboxAddress, mailboxFilter, mailboxKey, mailboxSince, refreshSharedMailbox, sharedMailbox, type MailboxRef } from './mailboxContext.js';
 
 const MAX_ATTEMPTS = 5;
 const DRAFT_FIELDS = ['draftType', 'draftSubject', 'draftBody', 'draftModel', 'draftCreatedAt', 'draftIntent'];
@@ -210,9 +209,9 @@ const INLINE_MAX = 8 * 1024 * 1024;
 
 /**
  * Reads one Gmail account. `prefix` namespaces its message ids (Gmail ids are only unique per account), so two
- * people's mailboxes never collide in the mail records; the shared mailbox keeps plain ids.
+ * people's mailboxes never collide in the mail records (mail read before per-person mailboxes kept plain ids).
  */
-export function gmailInboxSource(auth: ReturnType<typeof oauthClient> = oauthClient(), prefix = ''): InboxSource {
+export function gmailInboxSource(auth: ReturnType<typeof clientForToken>, prefix = ''): InboxSource {
   const gmail = google.gmail({ version: 'v1', auth });
   const inner = gmailSource(gmail);
   if (!prefix) return inner;
@@ -1241,7 +1240,7 @@ async function ensureFullHistory(key: string): Promise<void> {
   box.historyChecked = true;
   await inMailbox(box.ref, () => importLabels(box.source, key)).catch((e) => console.error(`[inbox] ${key}: labels could not be read:`, e instanceof Error ? e.message.split('\n')[0] : e));
   await inMailbox(box.ref, () => refreshRecipients(box.source));
-  if (key === sharedMailbox() || !box.ref.since) return;
+  if (!box.token || !box.ref.since) return;
   const s = await historyImportStatus(key);
   if (s && s.status !== 'running' && s.everything) return;
   console.log(`[inbox] ${key}: ${s ? 'resuming' : 'starting'} the full history import`);
@@ -1253,12 +1252,13 @@ export function inboxStatus() {
   return { ...inboxHealth };
 }
 
-/** Adds readers for the shared mailbox and every connected person; drops those that were disconnected. */
+/** Adds readers for every connected person (and the test source); drops those that were disconnected. */
 async function syncBoxes(): Promise<void> {
+  await refreshSharedMailbox();
   if (!boxes.has(sharedMailbox()) && activeSource) boxes.set(sharedMailbox(), { ref: { key: sharedMailbox(), address: sharedMailbox() }, source: activeSource, caughtUp: false });
   const accounts = await MailboxAccountModel.find().lean();
   const live = new Set(accounts.map((a) => a.email));
-  for (const key of [...boxes.keys()]) if (key !== sharedMailbox() && !live.has(key)) boxes.delete(key);
+  for (const [key, box] of [...boxes]) if (box.token && !live.has(key)) boxes.delete(key);
   for (const a of accounts) {
     const have = boxes.get(a.email);
     if (have && have.token === a.refreshToken) continue;
@@ -1271,11 +1271,11 @@ async function syncBoxes(): Promise<void> {
   }
 }
 
-/** One poll of one mailbox (catch-up first time), recording how it went on the person's account. */
-async function pollBox(key: string): Promise<void> {
+/** One poll of one mailbox (catch-up first time), recording how it went on the person's account. Returns what went wrong, if anything. */
+async function pollBox(key: string): Promise<string | undefined> {
   const box = boxes.get(key);
   if (!box) return;
-  await inMailbox(box.ref, async () => {
+  return inMailbox(box.ref, async () => {
     try {
       if (!box.caughtUp) {
         box.caughtUp = true;
@@ -1284,13 +1284,16 @@ async function pollBox(key: string): Promise<void> {
       const r = await pollInbox(box.source);
       await syncChanges(box.source, key).catch((e) => console.error(`[inbox] ${key}: could not read changes made in Gmail:`, e instanceof Error ? e.message.split('\n')[0] : e));
       if (!box.historyChecked) void ensureFullHistory(key).catch((e) => console.error(`[inbox] ${key}: history import could not start:`, e instanceof Error ? e.message : e));
-      if (key !== sharedMailbox()) await MailboxAccountModel.updateOne({ email: key }, { $set: { lastOkAt: new Date() }, $unset: { lastError: '' } });
+      if (box.token) await MailboxAccountModel.updateOne({ email: key }, { $set: { lastOkAt: new Date() }, $unset: { lastError: '' } });
       if (r.processed || r.failed) console.log(`[inbox] ${key}: ${r.processed} mail(s) handled${r.failed ? `, ${r.failed} failed (will retry)` : ''}`);
+      return undefined;
     } catch (error) {
-      if (key === sharedMailbox()) throw error;
-      const message = (error instanceof Error ? error.message : String(error)).split('\n')[0];
+      if (!box.token) throw error;
+      const message = (error instanceof Error ? error.message : String(error)).split('\n')[0]!;
       console.error(`[inbox] ${key}: poll failed: ${message}`);
-      await MailboxAccountModel.updateOne({ email: key }, { $set: { lastError: /invalid_grant|revoked|expired/i.test(message ?? '') ? 'Google access was withdrawn or expired — connect Gmail again.' : message } });
+      const shown = /invalid_grant|revoked|expired/i.test(message) ? 'Google access was withdrawn or expired — connect Gmail again.' : message;
+      await MailboxAccountModel.updateOne({ email: key }, { $set: { lastError: shown } });
+      return `${box.ref.address}: ${shown}`;
     }
   });
 }
@@ -1327,12 +1330,6 @@ export async function pollMailboxNow(key: string): Promise<void> {
 
 export function startInboxPoller(): void {
   if (env.EMAIL_PROVIDER !== 'gmail' || env.INBOX_POLL_SECONDS === 0) return;
-  try {
-    activeSource = gmailInboxSource();
-  } catch (error) {
-    // No shared mailbox configured: people's own mailboxes can still be read.
-    console.log(`[inbox] shared mailbox not read: ${error instanceof Error ? error.message : error}`);
-  }
   inboxHealth.running = true;
   // An import that was running when the server stopped will never finish: say so, and free the slot.
   void historyImportStatus().then((s) => {
@@ -1343,25 +1340,22 @@ export function startInboxPoller(): void {
     polling = true;
     try {
       await syncBoxes();
+      const problems: string[] = [];
       for (const key of [...boxes.keys()]) {
         try {
-          await pollBox(key);
-          if (key === sharedMailbox()) {
-            inboxHealth.lastOkAt = new Date();
-            delete inboxHealth.lastError;
-          }
+          const problem = await pollBox(key);
+          if (problem) problems.push(problem);
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          inboxHealth.lastError = message.split('\n')[0];
-          if (/insufficient|scope|403/i.test(message)) {
-            inboxHealth.stoppedReason = 'The Gmail permission does not allow reading — run the Gmail sign-in again.';
-            console.log('[inbox] the shared Gmail token can only send — run `npm --prefix backend run gmail:auth` again to allow reading. Reading it is off until then.');
-            boxes.delete(key);
-            activeSource = null;
-          } else {
-            console.error('[inbox] poll failed:', message);
-          }
+          const message = (error instanceof Error ? error.message : String(error)).split('\n')[0]!;
+          console.error('[inbox] poll failed:', message);
+          problems.push(message);
         }
+      }
+      // For the dashboard: every connected mailbox read, or what stopped one.
+      if (problems.length) inboxHealth.lastError = problems.join('; ');
+      else {
+        inboxHealth.lastOkAt = new Date();
+        delete inboxHealth.lastError;
       }
     } finally {
       polling = false;
@@ -1370,7 +1364,7 @@ export function startInboxPoller(): void {
   void tick();
   timer = setInterval(() => void tick(), env.INBOX_POLL_SECONDS * 1000);
   quickTimer = setInterval(() => void quickCheck(), QUICK_MS);
-  console.log(`[inbox] reading ${env.EMAIL_FROM_ADDRESS} and each connected mailbox every ${env.INBOX_POLL_SECONDS}s`);
+  console.log(`[inbox] reading each connected mailbox every ${env.INBOX_POLL_SECONDS}s`);
 }
 
 export function stopInboxPoller(): void {

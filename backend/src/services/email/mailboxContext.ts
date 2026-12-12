@@ -2,8 +2,9 @@
  * Whose mailbox the current code is working in.
  *
  * Each person who connects their Gmail has their own mailbox; conversations carry `mailbox` (the
- * person's sign-in email). The shared mailbox (EMAIL_FROM_ADDRESS, set in .env) is the one that existed
- * before: threads without a `mailbox` belong to it, and so do background jobs and team notices.
+ * person's sign-in email). There is no separate sales mailbox: the "shared" mailbox is one of those connected
+ * Gmails, the one an admin picked to send the app's own mail (Settings), else the first connected admin's.
+ * Threads without a `mailbox` belong to it, and so do background jobs that are about no one in particular.
  *
  * Inside the inbox poller the mailbox is set explicitly (`inMailbox`); inside an API request it is the
  * signed-in person. With sign-in off (local development, tests) everyone works in the shared mailbox.
@@ -11,7 +12,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { env } from '../../config/env.js';
 import { requestContext } from '../../middleware/requestContext.js';
+import { AppUserModel } from '../../models/appUser.model.js';
 import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
+import { getState } from '../../models/systemState.model.js';
 
 export interface MailboxRef {
   /** Stored on conversations as `mailbox`. */
@@ -24,7 +27,36 @@ export interface MailboxRef {
 
 const als = new AsyncLocalStorage<MailboxRef>();
 
-export const sharedMailbox = (): string => env.EMAIL_FROM_ADDRESS.toLowerCase();
+let chosen: string | null = null;
+
+/** The connected mailbox that sends mail about no one in particular (EMAIL_FROM_ADDRESS only when none is connected). */
+export const sharedMailbox = (): string => chosen ?? env.EMAIL_FROM_ADDRESS.toLowerCase();
+
+export const SENDING_MAILBOX_STATE = 'sendingMailbox';
+
+/** Re-reads which mailbox that is: the one an admin picked, else the first connected admin's, else the first connected. */
+export async function refreshSharedMailbox(): Promise<string> {
+  const [picked, accounts, admins] = await Promise.all([
+    getState<string>(SENDING_MAILBOX_STATE),
+    MailboxAccountModel.find({}, { email: 1 }).sort({ connectedAt: 1 }).lean(),
+    AppUserModel.find({ role: 'admin' }, { email: 1 }).lean(),
+  ]);
+  const keys = accounts.map((a) => a.email);
+  const adminSet = new Set(admins.map((a) => a.email.toLowerCase()));
+  chosen = (picked && keys.includes(picked) ? picked : keys.find((k) => adminSet.has(k)) ?? keys[0]) ?? null;
+  return sharedMailbox();
+}
+
+/** The mailbox mail to or from this person goes through: their own Gmail when connected, else the shared one. */
+export async function mailboxForPerson(email: string | undefined): Promise<string> {
+  const key = email?.trim().toLowerCase();
+  return key && (await MailboxAccountModel.exists({ email: key })) ? key : sharedMailbox();
+}
+
+/** A mailbox's Gmail address (its key when it is not connected). */
+export async function addressOfMailbox(key: string): Promise<string> {
+  return (await MailboxAccountModel.findOne({ email: key }, { gmailAddress: 1 }).lean())?.gmailAddress ?? key;
+}
 
 export const inMailbox = <T>(ref: MailboxRef, fn: () => Promise<T>): Promise<T> => als.run(ref, fn);
 

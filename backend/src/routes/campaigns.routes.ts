@@ -27,6 +27,7 @@ import {
   writeCampaignText,
 } from '../services/campaigns/campaignService.js';
 import { env } from '../config/env.js';
+import { sharedMailbox } from '../services/email/mailboxContext.js';
 import { getState } from '../models/systemState.model.js';
 import { catalogWatchTick } from '../services/catalog/catalogWatcher.js';
 import { getLaunchSettings, listLaunches, setLaunchSettings } from '../services/campaigns/productLaunch.js';
@@ -237,8 +238,8 @@ campaignsRouter.post(
   '/:id/test',
   asyncHandler(async (req, res) => {
     const body = z.object({ to: z.string().email().optional() }).parse(req.body ?? {});
-    // Default: the person testing — or the sales mailbox when signed in as a local dev/internal user.
-    const me = req.user?.email && !req.user.email.endsWith('@localhost') ? req.user.email : env.EMAIL_FROM_ADDRESS;
+    // Default: the person testing — or the shared mailbox when signed in as a local dev/internal user.
+    const me = req.user?.email && !req.user.email.endsWith('@localhost') ? req.user.email : sharedMailbox();
     const to = body.to ?? me;
     await sendTest(req.params.id!, to);
     res.json({ ok: true, to });

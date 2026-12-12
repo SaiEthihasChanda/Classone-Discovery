@@ -28,18 +28,19 @@ import { geminiGenerate, geminiModels } from '../ai/geminiProvider.js';
 import { logActivity } from '../activity/activityService.js';
 import { aiDraftForThread } from './conversationService.js';
 import { recipientOf, sendOnThread } from './outreachService.js';
-import { getEmailTransport } from './transports/index.js';
+import { senderFor } from './transports/index.js';
+import { sharedMailbox } from './mailboxContext.js';
 
 const HOUR = 3_600_000;
 const NO_ANSWER = new Set(['unsubscribe', 'out_of_office', 'not_interested']);
 
 // --- Who hears about it ----------------------------------------------------------------------------
 
-/** Every sales and admin user; the sales mailbox itself when there are none (local dev). */
+/** Every sales and admin user; the shared mailbox when there are none (local dev). */
 export async function teamRecipients(): Promise<string[]> {
   const users = (await AppUserModel.find({ role: { $in: ['sales', 'admin'] } }, { email: 1 }).lean()) as Array<{ email?: string }>;
   const emails = [...new Set(users.map((u) => String(u.email ?? '').toLowerCase()).filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) && !e.endsWith('@localhost')))];
-  return emails.length ? emails : [env.EMAIL_FROM_ADDRESS];
+  return emails.length ? emails : [sharedMailbox()];
 }
 
 // --- Signed "send this draft" links ------------------------------------------------------------------
@@ -236,7 +237,8 @@ export const shell = (title: string, intro: string, body: string) => `<div style
 const daysSince = (d: Date | string, now: Date) => Math.max(1, Math.floor((now.getTime() - new Date(d).getTime()) / (24 * HOUR)));
 
 export async function sendToTeam(subject: string, html: string, text: string): Promise<void> {
-  for (const to of await teamRecipients()) await getEmailTransport().send({ to, subject, html, text, internal: true });
+  // Each person's alert comes from their own Gmail (to themselves); the shared mailbox for anyone not connected.
+  for (const to of await teamRecipients()) await (await senderFor(to)).send({ to, subject, html, text, internal: true });
 }
 
 export async function notifyHoldingReply(thread: EmailThread, name: string, email: string, lastIn: EmailThread['messages'][number], holding: string): Promise<void> {

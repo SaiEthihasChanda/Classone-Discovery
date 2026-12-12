@@ -87,4 +87,35 @@ export async function runMailboxTests(check: Check): Promise<void> {
     const { completeConnect } = await import('../services/email/mailboxService.js');
     await assert.rejects(completeConnect('code', `${state.split('.')[0]}.forged`), /not valid/);
   });
+
+  await check('no separate sales mailbox: automatic mail goes from the picked Gmail, else an admin’s; notes go from the person’s own', async () => {
+    const { MailboxAccountModel } = await import('../models/mailboxAccount.model.js');
+    const { AppUserModel } = await import('../models/appUser.model.js');
+    const { setState } = await import('../models/systemState.model.js');
+    const { refreshSharedMailbox, mailboxForPerson, SENDING_MAILBOX_STATE } = await import('../services/email/mailboxContext.js');
+    const before = sharedMailbox();
+    const t = Date.now();
+    const sales = `sales-${t}@mbx.test`;
+    const boss = `boss-${t}@mbx.test`;
+    try {
+      // Only people with a connected Gmail can send; nobody connected = the stand-in address.
+      await MailboxAccountModel.deleteMany({});
+      assert.equal(await refreshSharedMailbox(), before);
+      await AppUserModel.create({ uid: `u-boss-${t}`, email: boss, name: 'Boss', role: 'admin' });
+      await MailboxAccountModel.create({ email: sales, gmailAddress: sales, refreshToken: 'x', connectedAt: new Date(t) });
+      await MailboxAccountModel.create({ email: boss, gmailAddress: boss, refreshToken: 'y', connectedAt: new Date(t + 1) });
+      assert.equal(await refreshSharedMailbox(), boss, 'an admin’s Gmail before anyone else’s');
+      await setState(SENDING_MAILBOX_STATE, sales);
+      assert.equal(await refreshSharedMailbox(), sales, 'the one an admin picked');
+      await MailboxAccountModel.deleteOne({ email: sales });
+      assert.equal(await refreshSharedMailbox(), boss, 'a picked Gmail that was disconnected no longer sends');
+      assert.equal(await mailboxForPerson(boss.toUpperCase()), boss);
+      assert.equal(await mailboxForPerson('nobody@mbx.test'), boss, 'someone not connected hears from the shared one');
+    } finally {
+      await MailboxAccountModel.deleteMany({ email: { $in: [sales, boss] } });
+      await AppUserModel.deleteMany({ email: boss });
+      await setState(SENDING_MAILBOX_STATE, null);
+      await refreshSharedMailbox();
+    }
+  });
 }

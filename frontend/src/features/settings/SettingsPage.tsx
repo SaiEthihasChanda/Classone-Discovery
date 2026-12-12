@@ -12,6 +12,7 @@ import { useAsync } from '../../hooks/useAsync';
 import { ErrorBanner, Loading } from '../../components/common';
 import { Tabs } from '../../components/ui';
 import { MailboxTab } from './MailboxTab';
+import { useAuth } from '../../auth/AuthProvider';
 
 const KINDS: InstitutionKind[] = ['IIT', 'NIT', 'IIIT'];
 
@@ -146,7 +147,10 @@ export function SettingsPage() {
 
 /** Read-only view of the email + AI config in effect — these live in .env, not the settings document. */
 function OutreachTab() {
-  const { data, loading, error } = useAsync(() => api.outreachConfig(), []);
+  const { data, loading, error, reload } = useAsync(() => api.outreachConfig(), []);
+  const { can } = useAuth();
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   if (loading && !data) return <Loading />;
   if (error) return <ErrorBanner message={error} />;
   if (!data) return null;
@@ -162,12 +166,55 @@ function OutreachTab() {
         <dl className="kv">
           <dt>Provider</dt>
           <dd>{data.email.provider === 'gmail' ? 'Gmail (real delivery)' : 'Ethereal (sandbox — nothing is delivered)'}</dd>
-          <dt>Sends as</dt>
-          <dd>
-            {data.email.fromName} &lt;{data.email.fromAddress}&gt;
-          </dd>
-          <dt>Gmail OAuth</dt>
-          <dd>{yes(data.email.gmailConfigured, data.email.gmailConfigured ? 'Connected' : 'Not connected')}</dd>
+          {data.email.provider === 'gmail' && (
+            <>
+              <dt>Your own mail</dt>
+              <dd>From your own Gmail, once you connect it in Conversations. Run results and alerts also come from your own Gmail, to you.</dd>
+              <dt>Automatic mail</dt>
+              <dd>
+                {data.email.mailboxes.length === 0 ? (
+                  yes(false, 'No Gmail connected yet')
+                ) : can('admin') ? (
+                  <select
+                    aria-label="Gmail that sends automatic mail"
+                    value={data.email.sendingMailbox ?? ''}
+                    disabled={saving}
+                    onChange={async (e) => {
+                      setSaving(true);
+                      setSaveError(null);
+                      try {
+                        await api.setSendingMailbox(e.target.value);
+                        reload();
+                      } catch (err) {
+                        setSaveError(err instanceof Error ? err.message : String(err));
+                      } finally {
+                        setSaving(false);
+                      }
+                    }}
+                  >
+                    {data.email.mailboxes.map((m) => (
+                      <option key={m.email} value={m.email}>
+                        {m.gmailAddress}
+                        {m.error ? ' (needs reconnecting)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  data.email.fromAddress
+                )}
+                <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>New-product emails, and alerts for anyone who has not connected their Gmail.</div>
+                {saveError && <ErrorBanner message={saveError} />}
+              </dd>
+            </>
+          )}
+          {data.email.provider !== 'gmail' && (
+            <>
+              <dt>Sends as</dt>
+              <dd>
+                {data.email.fromName} &lt;{data.email.fromAddress}&gt;
+              </dd>
+            </>
+          )}
         </dl>
       </section>
 

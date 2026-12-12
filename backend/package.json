@@ -21,8 +21,7 @@
     "test:enrichment": "tsx src/scripts/testEnrichment.ts",
     "probe:sources": "tsx src/scripts/probeSources.ts",
     "db:export": "tsx src/scripts/dbExport.ts",
-    "db:import": "tsx src/scripts/dbImport.ts",
-    "gmail:auth": "tsx src/scripts/gmailAuth.ts"
+    "db:import": "tsx src/scripts/dbImport.ts"
   },
   "dependencies": {
     "cors": "^2.8.5",

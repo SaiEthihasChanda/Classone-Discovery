@@ -10,7 +10,8 @@ import { google } from 'googleapis';
 import { env } from '../../config/env.js';
 import { ApiError } from '../../middleware/errorHandler.js';
 import { MailboxAccountModel } from '../../models/mailboxAccount.model.js';
-import { sharedMailbox } from './mailboxContext.js';
+import { refreshSharedMailbox, sharedMailbox } from './mailboxContext.js';
+import { forgetTeam } from './teamMembers.js';
 
 const SCOPES = ['https://www.googleapis.com/auth/gmail.send', 'https://www.googleapis.com/auth/gmail.modify'];
 
@@ -88,13 +89,15 @@ export async function completeConnect(code: string, state: string): Promise<stri
 
 export async function disconnect(email: string): Promise<void> {
   await MailboxAccountModel.deleteOne({ email: email.toLowerCase() });
+  forgetTeam();
+  await refreshSharedMailbox();
 }
 
 export interface MailboxStatus {
   /** Connecting is possible on this server. */
   available: boolean;
   connected: boolean;
-  /** The shared mailbox: this person's login is the one the server already reads. */
+  /** This person's Gmail is the one the app sends its own mail from (see mailboxContext.sharedMailbox). */
   shared: boolean;
   gmailAddress?: string;
   error?: string;
@@ -102,7 +105,6 @@ export interface MailboxStatus {
 
 export async function mailboxStatus(email: string): Promise<MailboxStatus> {
   const key = email.toLowerCase();
-  if (key === sharedMailbox()) return { available: mailboxConfigured(), connected: true, shared: true, gmailAddress: key };
   const acc = await MailboxAccountModel.findOne({ email: key }).lean();
-  return { available: mailboxConfigured(), connected: Boolean(acc), shared: false, gmailAddress: acc?.gmailAddress, error: acc?.lastError ?? undefined };
+  return { available: mailboxConfigured(), connected: Boolean(acc), shared: Boolean(acc) && key === sharedMailbox(), gmailAddress: acc?.gmailAddress, error: acc?.lastError ?? undefined };
 }

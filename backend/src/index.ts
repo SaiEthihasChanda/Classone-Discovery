@@ -13,6 +13,7 @@ import { startFlowEngine, stopFlowEngine } from './services/pipeline/flowEngine.
 import { startScheduleTicker, stopScheduleTicker } from './services/pipeline/pipelineRuns.js';
 import { startRunNotifier, stopRunNotifier } from './services/pipeline/runNotifier.js';
 import { startInboxPoller, stopInboxPoller } from './services/email/inboxPoller.js';
+import { refreshSharedMailbox } from './services/email/mailboxContext.js';
 import { startCampaignSender, stopCampaignSender } from './services/campaigns/campaignService.js';
 import { startOutbox, stopOutbox } from './services/email/outbox.js';
 import { startReplyWatch, stopReplyWatch } from './services/email/replyWatch.js';
@@ -38,6 +39,8 @@ async function main(): Promise<void> {
     console.log(`[api] health check: http://localhost:${env.PORT}/api/health`);
   });
 
+  // Which connected Gmail sends mail about no one in particular (refreshed on every inbox poll).
+  await refreshSharedMailbox().catch((e) => console.error('[mail] could not pick the sending mailbox:', e instanceof Error ? e.message : e));
   startScheduler();
   // Reads the sales inbox for replies and enquiries (Gmail only). Off with INBOX_POLL_SECONDS=0.
   startInboxPoller();

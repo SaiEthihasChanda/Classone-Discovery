@@ -7,12 +7,14 @@ import { ApiError } from '../../../middleware/errorHandler.js';
 import { AppUserModel } from '../../../models/appUser.model.js';
 import { MailboxAccountModel } from '../../../models/mailboxAccount.model.js';
 import { clientForToken } from '../mailboxService.js';
-import { sharedMailbox } from '../mailboxContext.js';
+import { mailboxForPerson, sharedMailbox } from '../mailboxContext.js';
 import type { EmailMessage, EmailSendResult, EmailTransport } from './types.js';
 
 export type { EmailMessage, EmailSendResult, EmailTransport } from './types.js';
 
 let cached: EmailTransport | null = null;
+/** Set by tests: every send goes to it, whichever mailbox it is from. */
+let override: EmailTransport | null = null;
 
 /**
  * Domains reserved for examples and testing (RFC 2606 / 6761): mail to them can never arrive, so it is
@@ -54,26 +56,36 @@ function guarded(t: EmailTransport): EmailTransport {
   };
 }
 
-/** Returns the transport `EMAIL_PROVIDER` selects. Cached — each provider manages its own connection/auth state. */
+/**
+ * Mail about no one in particular. With Gmail it goes out from the shared mailbox (mailboxContext.sharedMailbox:
+ * a connected person's Gmail), looked up at each send so a change of sending mailbox applies at once.
+ */
 export function getEmailTransport(): EmailTransport {
   if (cached) return cached;
-  cached = guarded(env.EMAIL_PROVIDER === 'gmail' ? new GmailTransport() : new EtherealTransport());
+  cached = env.EMAIL_PROVIDER === 'gmail' ? { name: 'gmail', send: async (m) => (await getTransportFor(sharedMailbox())).send(m) } : guarded(new EtherealTransport());
   return cached;
 }
 
 /**
- * The transport for a conversation's mailbox: the shared one, or the person's own Gmail. A person who
- * has not connected Gmail cannot send — never fall back to the shared address on their behalf.
+ * The transport for a conversation's mailbox: a person's own connected Gmail (unset = the shared one). A
+ * person who has not connected Gmail cannot send — never fall back to another address on their behalf.
  */
 export async function getTransportFor(mailbox: string | undefined): Promise<EmailTransport> {
-  if (!mailbox || mailbox === sharedMailbox() || env.EMAIL_PROVIDER !== 'gmail') return getEmailTransport();
-  const acc = await MailboxAccountModel.findOne({ email: mailbox }).lean();
-  if (!acc) throw new ApiError(409, 'Connect your Gmail first: this mailbox is not connected.');
+  if (override) return override;
+  if (env.EMAIL_PROVIDER !== 'gmail') return getEmailTransport();
+  const key = mailbox ?? sharedMailbox();
+  const acc = await MailboxAccountModel.findOne({ email: key }).lean();
+  if (!acc) throw new ApiError(409, key === sharedMailbox() ? 'No Gmail is connected to send from: connect one in Conversations.' : 'Connect your Gmail first: this mailbox is not connected.');
   const user = await AppUserModel.findOne({ email: mailbox }, { name: 1 }).lean();
   return guarded(new GmailTransport({ auth: () => clientForToken(acc.refreshToken), address: acc.gmailAddress, name: user?.name || acc.gmailAddress }));
 }
 
+/** For a note to one person (run finished, alerts, their visits): from their own Gmail to themselves, else from the shared mailbox. */
+export async function senderFor(person: string | undefined): Promise<EmailTransport> {
+  return getTransportFor(await mailboxForPerson(person));
+}
+
 /** Test seam (tests see every message, reserved addresses included). */
 export function setEmailTransport(transport: EmailTransport | null): void {
-  cached = transport;
+  cached = override = transport;
 }

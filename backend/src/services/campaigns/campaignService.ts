@@ -26,7 +26,8 @@ import { geminiGenerate, geminiModels } from '../ai/geminiProvider.js';
 import { sendOnNewThread } from '../email/outreachService.js';
 import { inSendWindow } from '../../utils/sendWindow.js';
 import { addTracking, engagementByCampaign } from './tracking.js';
-import { getEmailTransport } from '../email/transports/index.js';
+import { senderFor } from '../email/transports/index.js';
+import { addressOfMailbox, mailboxForPerson } from '../email/mailboxContext.js';
 import { listUnsubscribeHeader, renderCampaign, type Asset, type Recipient } from './campaignRender.js';
 
 
@@ -122,7 +123,7 @@ export async function sendTest(campaignId: string, to: string) {
   const c = await getCampaign(campaignId);
   if (!c.subject.trim()) throw new ApiError(400, 'Add a subject first.');
   const out = renderCampaign(c, { name: 'Dr. Test Recipient', title: 'Professor', institute: 'Test Institute', department: 'Chemistry' }, await renderContext(c.blocks, 'email'));
-  await getEmailTransport().send({ to, subject: `[TEST] ${out.subject}`, text: out.text, html: out.html, attachments: out.attachments, listUnsubscribe: listUnsubscribeHeader(), internal: true });
+  await (await senderFor(to)).send({ to, subject: `[TEST] ${out.subject}`, text: out.text, html: out.html, attachments: out.attachments, listUnsubscribe: listUnsubscribeHeader(await addressOfMailbox(await mailboxForPerson(to))), internal: true });
 }
 
 // --- Campaign lifecycle -----------------------------------------------------------------------------
@@ -331,7 +332,10 @@ async function sendOne(c: CampaignDoc, r: { _id: unknown; leadId?: string; email
     return;
   }
   const out = renderCampaign(c, recipientOfLead(lead), await renderContext(c.blocks, 'email'));
+  // From the Gmail of whoever made the campaign; automatic ones (new products) from the shared mailbox.
+  const mailbox = await mailboxForPerson(c.createdBy);
   const thread = await repositories.threads.create({
+    mailbox,
     leadId: r.leadId,
     contactEmail: r.email,
     contactName: lead.person.name,
@@ -349,7 +353,7 @@ async function sendOne(c: CampaignDoc, r: { _id: unknown; leadId?: string; email
     // Real sends only (not previews or test sends): an open image and tracked links for this recipient.
     html: addTracking(out.html, String(r._id)),
     attachments: out.attachments,
-    listUnsubscribe: listUnsubscribeHeader(),
+    listUnsubscribe: listUnsubscribeHeader(await addressOfMailbox(mailbox)),
     type: 'campaign',
     draftedBy: 'human',
     sentBy: c.createdBy,
