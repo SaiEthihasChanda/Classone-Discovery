@@ -2918,3 +2918,12 @@ button.file-pill:hover:not(:disabled) { background: var(--accent-soft); color: v
 .pdf-pages { width: 100%; }
 .pdf-pages canvas { display: block; width: 100%; height: auto; margin-bottom: 10px; background: #fff; }
 .preview-note { color: #fff; font-size: 14px; }
+
+/* "Reconnect Gmail" across the top of the page while Google access has stopped. */
+.reconnect-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 0 0 14px;
+}

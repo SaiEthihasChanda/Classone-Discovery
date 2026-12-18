@@ -323,7 +323,7 @@ export const api = {
   leadBrandOptions: () => request<{ items: BrandOption[] }>('/leads/brand-options'),
 
   me: () => request<Me>('/me'),
-  connectMailbox: () => request<{ url: string }>('/mailbox/connect', { method: 'POST', body: JSON.stringify({ returnTo: window.location.origin }) }),
+  connectMailbox: (returnTo = window.location.origin) => request<{ url: string }>('/mailbox/connect', { method: 'POST', body: JSON.stringify({ returnTo }) }),
   disconnectMailbox: () => request<{ ok: boolean }>('/mailbox/disconnect', { method: 'POST', body: '{}' }),
   outreachConfig: () => request<OutreachConfig>('/settings/outreach'),
   setSendingMailbox: (email: string) => request<{ sendingMailbox: string }>('/settings/sending-mailbox', { method: 'PUT', body: JSON.stringify({ email }) }),

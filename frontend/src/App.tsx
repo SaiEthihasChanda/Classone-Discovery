@@ -13,7 +13,7 @@ import { VisitReplyPage } from './features/visits/VisitReplyPage';
 import { AdminPage } from './features/admin/AdminPage';
 import { useAuth } from './auth/AuthProvider';
 import { SignInScreen } from './auth/SignInScreen';
-import { ConnectGmailScreen } from './auth/ConnectGmailScreen';
+import { ConnectGmailScreen, ReconnectGmailBanner, mailboxBroken } from './auth/ConnectGmailScreen';
 import { Icon } from './components/ui';
 import { api } from './api/client';
 import { AnimatePresence, MotionConfig, motion, pageMotion, softSpring } from './components/motion';
@@ -185,7 +185,7 @@ function BottomTray() {
 /** Salespeople and admins read and send from their own Gmail; viewers, and servers without Google set up, do not need one. */
 function needsMailbox(me: ReturnType<typeof useAuth>['me'], skipped: boolean): boolean {
   const m = me?.mailbox;
-  return Boolean(m && m.available && !m.connected && !skipped && (me?.role === 'sales' || me?.role === 'admin'));
+  return Boolean(m && m.available && (!m.connected || mailboxBroken(m)) && !skipped && (me?.role === 'sales' || me?.role === 'admin'));
 }
 
 export function App() {
@@ -209,6 +209,7 @@ export function App() {
     <div className="layout">
       <Sidebar />
       <main className="main">
+        <ReconnectGmailBanner />
         {/* Each section rises in on arrival; transform settles back to none, so fixed drawers inside stay fixed. */}
         <motion.div key={pathname.split('/')[1] || 'home'} className="page" {...pageMotion}>
         <Routes>
