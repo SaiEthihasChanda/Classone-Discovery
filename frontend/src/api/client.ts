@@ -41,7 +41,12 @@ import type { Invite, InviteAnswer, MailBox, MailRow, OtherMailOpened, OutboxIte
   Product,
 } from '../types';
 
-const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? 'http://localhost:4000/api';
+// The dev server talks to a local backend. Every built copy (website, both phone apps) talks to the live
+// server: a localhost address from the shared .env (meant for development) is never built in.
+const LIVE_API = 'https://142-93-215-179.sslip.io/api';
+const envApi = import.meta.env.VITE_API_BASE_URL as string | undefined;
+// MODE, not DEV: the shared .env sets NODE_ENV=development, which would make a build look like the dev server.
+const BASE_URL = import.meta.env.MODE === 'development' ? (envApi ?? 'http://localhost:4000/api') : envApi && !/\/\/(localhost|127\.0\.0\.1)[:/]/.test(envApi) ? envApi : LIVE_API;
 
 export class ApiError extends Error {
   constructor(
