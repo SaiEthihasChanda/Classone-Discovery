@@ -47,7 +47,7 @@ export function VisitorForm() {
   return (
     <div className="auth-screen">
       <div className="auth-card" style={{ maxWidth: 560, width: '100%', textAlign: 'left' }}>
-        <img src="/brand/app-icon.svg" alt="" className="auth-logo" />
+        <img src="/brand/conf-app-icon.svg" alt="" className="auth-logo" />
         {error && <p>This form link is not valid.</p>}
         {data && !data.open && <><h1>{data.name}</h1><p className="muted">This form is closed. Thank you for visiting us.</p></>}
         {data?.open && done && (
